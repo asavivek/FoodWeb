@@ -211,7 +211,19 @@ export const refresh = asyncHandler(async (req, res) => {
   );
 
   if (validIndex === -1) {
-    throw new ApiError(401, 'Refresh token is revoked or expired.');
+    // Reuse detection: valid signed refresh token that is no longer stored -> revoke all sessions
+    user.refreshTokens = [];
+    await user.save();
+    clearAuthCookies(res);
+    await recordActivity({
+      actorId: user._id,
+      actorRole: user.role,
+      action: 'REFRESH_TOKEN_REUSE_DETECTED',
+      targetType: 'User',
+      targetId: user._id,
+      req,
+    });
+    throw new ApiError(401, 'Refresh token is revoked or expired. Please log in again.');
   }
 
   // Rotate refresh token
@@ -259,6 +271,60 @@ export const logout = asyncHandler(async (req, res) => {
   });
 });
 
+export const logoutAll = asyncHandler(async (req, res) => {
+  await User.findByIdAndUpdate(req.user._id, { $set: { refreshTokens: [] } });
+  clearAuthCookies(res);
+
+  await recordActivity({
+    actorId: req.user._id,
+    actorRole: req.user.role,
+    action: 'USER_LOGGED_OUT_ALL',
+    targetType: 'User',
+    targetId: req.user._id,
+    req,
+  });
+
+  return sendSuccess(res, {
+    statusCode: 200,
+    message: 'All sessions have been invalidated.',
+  });
+});
+
+export const changePassword = asyncHandler(async (req, res) => {
+  const { currentPassword, newPassword } = req.body;
+  const user = await User.findById(req.user._id).select('+password +refreshTokens');
+  if (!user) throw new ApiError(404, 'User not found.');
+
+  const isMatch = await user.comparePassword(currentPassword);
+  if (!isMatch) {
+    throw new ApiError(401, 'Current password is incorrect.');
+  }
+
+  user.password = newPassword;
+  // Revoke all previous sessions and issue a fresh session for this device
+  const accessToken = generateAccessToken(user);
+  const refreshToken = generateRefreshToken(user);
+  user.refreshTokens = [buildRefreshTokenEntry(refreshToken)];
+  await user.save();
+
+  setAuthCookies(res, accessToken, refreshToken);
+
+  await recordActivity({
+    actorId: user._id,
+    actorRole: user.role,
+    action: 'PASSWORD_CHANGED',
+    targetType: 'User',
+    targetId: user._id,
+    req,
+  });
+
+  return sendSuccess(res, {
+    statusCode: 200,
+    message: 'Password changed successfully. All previous sessions have been revoked.',
+    data: { accessToken },
+  });
+});
+
 export const getMe = asyncHandler(async (req, res) => {
   let restaurant = null;
   if (req.user.role === ROLES.RESTAURANT) {
@@ -297,7 +363,7 @@ export const verifyEmail = asyncHandler(async (req, res) => {
   return sendSuccess(res, {
     statusCode: 200,
     message: 'Email verified successfully.',
-    data: { user: user.toSafeJSON() },
+    data: { verified: true },
   });
 });
 
@@ -330,7 +396,7 @@ export const forgotPassword = asyncHandler(async (req, res) => {
   const user = await User.findOne({ email });
 
   // Always return a generic response to prevent account enumeration
-  if (!user) {
+  if (!user || user.accountStatus === ACCOUNT_STATUS.SUSPENDED) {
     return sendSuccess(res, {
       statusCode: 200,
       message: 'If an account with that email exists, a password reset link has been generated.',
@@ -369,7 +435,7 @@ export const resetPassword = asyncHandler(async (req, res) => {
   const { email, token, password } = req.body;
 
   const user = await User.findOne({ email }).select('+refreshTokens');
-  if (!user) {
+  if (!user || user.accountStatus === ACCOUNT_STATUS.SUSPENDED) {
     throw new ApiError(400, 'Invalid or expired password reset request.');
   }
 

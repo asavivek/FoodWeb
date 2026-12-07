@@ -1,14 +1,28 @@
 import rateLimit from 'express-rate-limit';
 import { env } from '../config/env.js';
 
-const skipInTest = () => env.NODE_ENV === 'test';
+const shouldSkipRateLimit = () =>
+  env.NODE_ENV === 'test' && process.env.FORCE_RATE_LIMIT_TEST !== 'true';
+
+export const loginRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  skipSuccessfulRequests: true,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: shouldSkipRateLimit,
+  message: {
+    success: false,
+    message: 'Too many failed login attempts. Please try again in 15 minutes.',
+  },
+});
 
 export const authRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 30,
+  max: 25,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: skipInTest,
+  skip: shouldSkipRateLimit,
   message: {
     success: false,
     message: 'Too many authentication attempts. Please try again in 15 minutes.',
@@ -17,10 +31,10 @@ export const authRateLimiter = rateLimit({
 
 export const sensitiveRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 20,
+  max: 15,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: skipInTest,
+  skip: shouldSkipRateLimit,
   message: {
     success: false,
     message: 'Rate limit exceeded for sensitive operation. Please try again later.',
@@ -32,7 +46,7 @@ export const apiRateLimiter = rateLimit({
   max: 600,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: skipInTest,
+  skip: shouldSkipRateLimit,
   message: {
     success: false,
     message: 'Too many requests. Please slow down.',

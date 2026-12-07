@@ -269,6 +269,15 @@ export const getRestaurantMenu = asyncHandler(async (req, res) => {
   const restaurant = await Restaurant.findById(id);
   if (!restaurant) throw new ApiError(404, 'Restaurant not found.');
 
+  const isOwnerOrAdmin =
+    req.user &&
+    (req.user.role === ROLES.ADMIN ||
+      restaurant.ownerId.toString() === req.user._id.toString());
+
+  if (restaurant.approvalStatus !== APPROVAL_STATUS.APPROVED && !isOwnerOrAdmin) {
+    throw new ApiError(404, 'Restaurant is not available.');
+  }
+
   const [categories, menuItems] = await Promise.all([
     Category.find({ restaurantId: id, isActive: true }).sort({ displayOrder: 1 }),
     MenuItem.find({ restaurantId: id }).sort({ isBestseller: -1, name: 1 }),

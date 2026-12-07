@@ -3,10 +3,16 @@ import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
 
 function getAccessSecret() {
+  if (env.NODE_ENV === 'production' && !env.JWT_ACCESS_SECRET) {
+    throw new Error('JWT_ACCESS_SECRET must be configured in production.');
+  }
   return env.JWT_ACCESS_SECRET || 'foodweb_dev_access_secret_do_not_use_in_prod';
 }
 
 function getRefreshSecret() {
+  if (env.NODE_ENV === 'production' && !env.JWT_REFRESH_SECRET) {
+    throw new Error('JWT_REFRESH_SECRET must be configured in production.');
+  }
   return env.JWT_REFRESH_SECRET || 'foodweb_dev_refresh_secret_do_not_use_in_prod';
 }
 

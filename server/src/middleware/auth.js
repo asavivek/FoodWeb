@@ -37,6 +37,10 @@ export async function authenticateUser(req, res, next) {
       throw new ApiError(403, 'Your account has been suspended. Please contact support.');
     }
 
+    if (decoded.role && decoded.role !== user.role) {
+      throw new ApiError(401, 'Session role mismatch. Please log in again.');
+    }
+
     req.user = user;
     next();
   } catch (err) {

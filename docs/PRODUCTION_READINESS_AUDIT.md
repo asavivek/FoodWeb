@@ -37,7 +37,7 @@
 | Admin self-registration blocked & RBAC middleware | `PASS` | `registerSchema` rejects `ADMIN`, `authorizeRoles` enforces backend permissions (`phase4.test.js` verified 403 for customers). |
 | Email verification & password reset delivery | `WAITING FOR CREDENTIALS` | Token generation/hashing/expiry logic is implemented and tested (`auth.test.js`), but emails cannot actually be sent until SMTP credentials (`EMAIL_HOST`, `EMAIL_USER`, `EMAIL_PASSWORD`) are configured in Render. |
 | **Production npm dependency vulnerabilities** | `PASS` | **0 vulnerabilities** (`npm audit --omit=dev` verified). Upgraded `ws` (`8.23.1` override), `nodemailer@10.6.4`, `multer@2.5.0`, `react-router-dom@7.18.7`, `zod@4.6.7`, `react-hook-form@7.93.0`, and `@hookform/resolvers@7.0.12`. |
-| **Seeded demo admin credentials in live DB** | `FAIL` | Default seeded `admin@foodweb.app` password (`Admin@FoodWeb2026!`) is documented in `.env.example` / `seed.js`; must be rotated in production MongoDB Atlas. |
+| **Seeded demo admin credentials in live DB** | `PARTIALLY IMPLEMENTED` | Secure password-rotation endpoint (`POST /api/v1/auth/change-password`) and one-time CLI rotation utility (`server/src/utils/rotateAdminPassword.js`) implemented, and production seed guard added. Live rotation in MongoDB Atlas is awaiting user execution/approval. |
 
 ### C. Database Reliability (MongoDB Atlas & Mongoose)
 | Check | Status | Findings & Evidence |
@@ -155,3 +155,50 @@
   - **Frontend Production Build (`npm --workspace=client run build`):** Built cleanly (`dist/index.html`, `dist/assets/index-D3lauj8v.js` `1,219.45 kB`).
   - **Production Dependency Audit (`npm audit --omit=dev`):** `found 0 vulnerabilities`.
 - **Deployment Note:** Changes are verified locally and awaiting user approval before pushing to GitHub and redeploying to Render & Vercel.
+
+### Phase 2 Production Deployment & Live Verification (2026-12-07)
+- **GitHub Commit Pushed:** `ec471e6` (`main` on `https://github.com/asavivek/FoodWeb`)
+- **Vercel Production Deployment:** `dpl_9feDvraQwqbN2d6e9Vk3XBC1ockK` (`https://foodweb-csi9n2r92-asavivek.vercel.app` → aliased to `https://foodweb-eight-chi.vercel.app`, status `READY`)
+- **Render Service:** `https://foodweb-api-xf1o.onrender.com` (auto-deployed from `main`)
+- **Live Verification Results (Executed Post-Deploy):**
+  - `GET https://foodweb-eight-chi.vercel.app/` → `200 OK` (FoodWeb HTML)
+  - `GET https://foodweb-eight-chi.vercel.app/restaurants` → `200 OK` (SPA rewrite verified)
+  - `GET https://foodweb-api-xf1o.onrender.com/api/v1/health` → `200 OK`, `database: "CONNECTED"`, `environment: "production"`
+  - `GET /api/v1/restaurants` (with `Origin: https://foodweb-eight-chi.vercel.app`) → `200 OK`, `count=3`, `ACAO: https://foodweb-eight-chi.vercel.app`
+  - `GET /api/v1/restaurants/bella-forno-pizzeria` → `200 OK`, `items=2`
+  - `POST /api/v1/auth/login` (`customer@foodweb.app`) → `200 OK`, `role=CUSTOMER`, JWT token issued
+  - `GET /api/v1/users/addresses` → `200 OK`, `count=1`
+  - `POST /api/v1/cart/items` + `DELETE /api/v1/cart` → `200 OK`, server-side pricing `subtotal=399, total=453.95` (cleaned up without creating stray production orders)
+  - Socket.IO (`https://foodweb-api-xf1o.onrender.com`) → authenticated client connected over `websocket` (`id: dfhAdXELBAYF0AZtAAAA`)
+- **Confirmed Deployed Dependency Versions (`ec471e6`):** `nodemailer@10.6.4`, `multer@2.5.0`, `react-router-dom@7.18.7`, `zod@4.6.7`, `react-hook-form@7.93.0`, `@hookform/resolvers@7.0.12`, `ws@8.23.1` (`0 vulnerabilities` in `npm audit --omit=dev`).
+- **Logs Note:** Vercel build completed in 22s with zero build errors; Render dashboard runtime logs are not directly exposed via CLI without a Render API key (no errors observed across all live API/Socket/DB checks).
+
+---
+
+## 6. Phase 3 Execution Log — Authentication & Security (2026-12-07)
+
+### Vulnerabilities Discovered
+1. **Unapproved Restaurant Data Exposure (`GET /api/v1/restaurants/:id/menu`, `GET /api/v1/reviews/restaurant/:restaurantId`):** Both public endpoints returned menus and reviews even when a restaurant was `PENDING_APPROVAL` or `SUSPENDED`.
+2. **Missing Authenticated Password Rotation & Logout-All:** No `/auth/change-password` or `/auth/logout-all` endpoints existed for rotating passwords (including `admin@foodweb.app`) and revoking all active refresh sessions.
+3. **Refresh Token Reuse Detection Missing:** Replaying an already-rotated refresh token returned `401` without revoking the user's remaining active sessions.
+4. **Suspended User Password Reset & Verification Leakage:** `forgotPassword`/`resetPassword` did not block `SUSPENDED` accounts, `/verify-email` lacked rate limiting and returned the full user object unauthenticated, and `getAccessSecret`/`getRefreshSecret` allowed dev fallback strings unless caught by `validateSecurityEnv()`.
+5. **JWT Role-Change Staleness & Order PII Over-Sharing:** `authenticateUser` did not verify `decoded.role === user.role`; `getOrderById` exposed `restaurantId.ownerId` to customers and `customerId.email` to delivery partners; `declineAssignment` did not verify `assignmentStatus === 'OPEN'`.
+6. **Login Brute-Force Limiter:** Login shared the general 30-req auth limiter; tightened to 10 failed attempts per 15 mins (`skipSuccessfulRequests: true`).
+7. **Production Seed Safety:** `seed.js` could fall back to a default admin password even if run with `NODE_ENV=production`.
+
+### Security Improvements Implemented & Files Modified
+- [server/src/utils/jwt.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/utils/jwt.js): Throw explicit errors in production if `JWT_ACCESS_SECRET` or `JWT_REFRESH_SECRET` are missing.
+- [server/src/middleware/auth.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/middleware/auth.js): Enforce `decoded.role === user.role` check in `authenticateUser`.
+- [server/src/middleware/rateLimiter.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/middleware/rateLimiter.js): Added `loginRateLimiter` (`max: 10`, `skipSuccessfulRequests: true`), tightened `sensitiveRateLimiter` (`max: 15`) and `authRateLimiter` (`max: 25`), plus `FORCE_RATE_LIMIT_TEST` hook for automated testing.
+- [server/src/validators/authValidators.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/validators/authValidators.js): Added `strongPasswordSchema` and `changePasswordSchema`.
+- [server/src/controllers/authController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/authController.js) & [server/src/routes/authRoutes.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/routes/authRoutes.js): Added `changePassword` (`POST /api/v1/auth/change-password`), `logoutAll` (`POST /api/v1/auth/logout-all`), refresh-token reuse detection (`REFRESH_TOKEN_REUSE_DETECTED`), suspended-account checks on password reset, minimal `{ verified: true }` response on `/verify-email`, and rate limiting on `/login`, `/refresh`, and `/verify-email`.
+- [server/src/controllers/restaurantController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/restaurantController.js) & [server/src/routes/restaurantRoutes.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/routes/restaurantRoutes.js): Gated `GET /:id/menu` to `APPROVED` restaurants (or owner/admin).
+- [server/src/controllers/reviewController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/reviewController.js) & [server/src/routes/reviewRoutes.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/routes/reviewRoutes.js): Gated `GET /restaurant/:restaurantId` to `APPROVED` restaurants (or owner/admin).
+- [server/src/controllers/orderController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/orderController.js): Stripped `restaurantId.ownerId` for non-owners and `customerId.email` from delivery partner order responses.
+- [server/src/controllers/deliveryController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/deliveryController.js): Restricted `declineAssignment` to `OPEN` assignments with 404 handling.
+- [server/src/utils/seed.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/utils/seed.js) & [server/src/utils/rotateAdminPassword.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/utils/rotateAdminPassword.js): Enforced explicit `SEED_ADMIN_PASSWORD` in production and added interactive one-time admin password rotation script.
+- [server/tests/security.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/security.test.js): Added 6 comprehensive security/RBAC/isolation/rate-limit tests.
+
+### Tests Executed & Results (Post-Edit)
+- **Backend Suite (`npm --workspace=server run test`):** `6/6` files passed, `28/28` tests passed (`security.test.js` 6/6, `auth.test.js` 6/6, `services.test.js` 6/6, `phase2.test.js` 4/4, `phase3.test.js` 3/3, `phase4.test.js` 3/3).
+- **Frontend Suite (`npm --workspace=client run test`):** `2/2` files passed, `8/8` tests passed.

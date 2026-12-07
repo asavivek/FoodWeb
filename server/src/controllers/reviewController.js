@@ -5,7 +5,7 @@ import { Review } from '../models/Review.js';
 import { ApiError } from '../utils/ApiError.js';
 import { sendSuccess } from '../utils/ApiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
-import { ORDER_STATUS } from '../utils/constants.js';
+import { APPROVAL_STATUS, ORDER_STATUS, ROLES } from '../utils/constants.js';
 
 export const createReviewSchema = z.object({
   orderId: z.string().min(1),
@@ -80,6 +80,18 @@ export const getMyReviews = asyncHandler(async (req, res) => {
 });
 
 export const getRestaurantReviews = asyncHandler(async (req, res) => {
+  const restaurant = await Restaurant.findById(req.params.restaurantId);
+  if (!restaurant) throw new ApiError(404, 'Restaurant not found.');
+
+  const isOwnerOrAdmin =
+    req.user &&
+    (req.user.role === ROLES.ADMIN ||
+      restaurant.ownerId.toString() === req.user._id.toString());
+
+  if (restaurant.approvalStatus !== APPROVAL_STATUS.APPROVED && !isOwnerOrAdmin) {
+    throw new ApiError(404, 'Restaurant is not available.');
+  }
+
   const reviews = await Review.find({
     restaurantId: req.params.restaurantId,
     isVisible: true,

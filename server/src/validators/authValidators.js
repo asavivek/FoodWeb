@@ -1,6 +1,14 @@
 import { z } from 'zod';
 import { ROLES } from '../utils/constants.js';
 
+export const strongPasswordSchema = z
+  .string()
+  .min(8, 'Password must be at least 8 characters')
+  .max(100)
+  .regex(/[A-Z]/, 'Password must contain at least one uppercase letter')
+  .regex(/[a-z]/, 'Password must contain at least one lowercase letter')
+  .regex(/[0-9]/, 'Password must contain at least one number');
+
 export const registerSchema = z.object({
   name: z.string().trim().min(2, 'Name must be at least 2 characters').max(80),
   email: z.string().trim().email('Valid email is required').toLowerCase(),
@@ -9,13 +17,7 @@ export const registerSchema = z.object({
     .trim()
     .min(10, 'Phone number must be at least 10 digits')
     .max(16, 'Phone number is too long'),
-  password: z
-    .string()
-    .min(8, 'Password must be at least 8 characters')
-    .max(100)
-    .regex(/[A-Z]/, 'Password must contain at least one uppercase letter')
-    .regex(/[a-z]/, 'Password must contain at least one lowercase letter')
-    .regex(/[0-9]/, 'Password must contain at least one number'),
+  password: strongPasswordSchema,
   role: z
     .enum([ROLES.CUSTOMER, ROLES.RESTAURANT, ROLES.DELIVERY])
     .optional()
@@ -57,14 +59,18 @@ export const forgotPasswordSchema = z.object({
 export const resetPasswordSchema = z.object({
   email: z.string().trim().email('Valid email is required').toLowerCase(),
   token: z.string().trim().min(10, 'Reset token is required'),
-  password: z
-    .string()
-    .min(8, 'Password must be at least 8 characters')
-    .max(100)
-    .regex(/[A-Z]/, 'Password must contain at least one uppercase letter')
-    .regex(/[a-z]/, 'Password must contain at least one lowercase letter')
-    .regex(/[0-9]/, 'Password must contain at least one number'),
+  password: strongPasswordSchema,
 });
+
+export const changePasswordSchema = z
+  .object({
+    currentPassword: z.string().min(1, 'Current password is required'),
+    newPassword: strongPasswordSchema,
+  })
+  .refine((d) => d.currentPassword !== d.newPassword, {
+    message: 'New password must differ from your current password',
+    path: ['newPassword'],
+  });
 
 export const verifyEmailSchema = z.object({
   email: z.string().trim().email('Valid email is required').toLowerCase(),

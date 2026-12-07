@@ -38,9 +38,14 @@ export async function runSeed({ silent = false } = {}) {
     { upsert: true, new: true }
   );
 
-  // 2. Admin User (seeded securely via env or dev defaults)
+  // 2. Admin User (seeded securely via env; production requires explicit SEED_ADMIN_PASSWORD)
   const adminEmail = process.env.SEED_ADMIN_EMAIL || 'admin@foodweb.app';
-  const adminPassword = process.env.SEED_ADMIN_PASSWORD || 'Admin@FoodWeb2026!';
+  const adminPassword = process.env.SEED_ADMIN_PASSWORD || (
+    process.env.NODE_ENV === 'production' ? '' : 'Admin@FoodWeb2026!'
+  );
+  if (process.env.NODE_ENV === 'production' && !adminPassword) {
+    throw new Error('SEED_ADMIN_PASSWORD must be explicitly set when seeding in production.');
+  }
   let admin = await User.findOne({ email: adminEmail });
   if (!admin) {
     admin = await User.create({

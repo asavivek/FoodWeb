@@ -198,9 +198,14 @@ export const acceptAssignment = asyncHandler(async (req, res) => {
 
 export const declineAssignment = asyncHandler(async (req, res) => {
   ensureApprovedPartner(req.user);
-  await DeliveryAssignment.findByIdAndUpdate(req.params.id, {
-    $addToSet: { declinedBy: req.user._id },
-  });
+  const assignment = await DeliveryAssignment.findOneAndUpdate(
+    { _id: req.params.id, assignmentStatus: 'OPEN' },
+    { $addToSet: { declinedBy: req.user._id } },
+    { new: true }
+  );
+  if (!assignment) {
+    throw new ApiError(404, 'Open delivery assignment not found.');
+  }
   return sendSuccess(res, { message: 'Assignment declined.' });
 });
 

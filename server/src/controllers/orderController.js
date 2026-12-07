@@ -254,8 +254,14 @@ export const getOrderById = asyncHandler(async (req, res) => {
     throw new ApiError(403, 'You do not have permission to view this order.');
   }
 
-  // Strip delivery partner live GPS unless actively in transit or authorized
+  // Strip sensitive fields based on requester role
   const safeOrder = order.toObject();
+  if (safeOrder.restaurantId && !isAdmin && !isRestaurantOwner) {
+    delete safeOrder.restaurantId.ownerId;
+  }
+  if (safeOrder.customerId && isDeliveryPartner && !isAdmin) {
+    delete safeOrder.customerId.email;
+  }
   const activeDeliveryStatuses = [ORDER_STATUS.PICKED_UP, ORDER_STATUS.OUT_FOR_DELIVERY];
   if (
     safeOrder.deliveryPartnerId?.deliveryProfile &&

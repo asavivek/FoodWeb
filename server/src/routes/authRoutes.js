@@ -1,9 +1,11 @@
 import express from 'express';
 import {
+  changePassword,
   forgotPassword,
   getMe,
   login,
   logout,
+  logoutAll,
   refresh,
   register,
   resendVerification,
@@ -11,9 +13,14 @@ import {
   verifyEmail,
 } from '../controllers/authController.js';
 import { authenticateUser } from '../middleware/auth.js';
-import { authRateLimiter, sensitiveRateLimiter } from '../middleware/rateLimiter.js';
+import {
+  authRateLimiter,
+  loginRateLimiter,
+  sensitiveRateLimiter,
+} from '../middleware/rateLimiter.js';
 import { validateRequest } from '../middleware/validateRequest.js';
 import {
+  changePasswordSchema,
   forgotPasswordSchema,
   loginSchema,
   registerSchema,
@@ -24,11 +31,24 @@ import {
 const router = express.Router();
 
 router.post('/register', authRateLimiter, validateRequest({ body: registerSchema }), register);
-router.post('/login', authRateLimiter, validateRequest({ body: loginSchema }), login);
-router.post('/refresh', refresh);
+router.post('/login', loginRateLimiter, validateRequest({ body: loginSchema }), login);
+router.post('/refresh', authRateLimiter, refresh);
 router.post('/logout', logout);
+router.post('/logout-all', authenticateUser, logoutAll);
 router.get('/me', authenticateUser, getMe);
-router.post('/verify-email', validateRequest({ body: verifyEmailSchema }), verifyEmail);
+router.post(
+  '/change-password',
+  sensitiveRateLimiter,
+  authenticateUser,
+  validateRequest({ body: changePasswordSchema }),
+  changePassword
+);
+router.post(
+  '/verify-email',
+  authRateLimiter,
+  validateRequest({ body: verifyEmailSchema }),
+  verifyEmail
+);
 router.post('/resend-verification', sensitiveRateLimiter, authenticateUser, resendVerification);
 router.post(
   '/forgot-password',

@@ -42,7 +42,7 @@ router.patch(
   updateRestaurant
 );
 
-router.get('/:id/menu', getRestaurantMenu);
+router.get('/:id/menu', optionalAuth, getRestaurantMenu);
 router.get('/:slug', optionalAuth, getRestaurantBySlug);
 
 export default router;
