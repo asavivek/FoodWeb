@@ -14,8 +14,6 @@ services:
         value: 10000
       - key: CLIENT_URL
         sync: false
-      - key: SERVER_URL
-        sync: false
       - key: MONGODB_URI
         sync: false
       - key: JWT_ACCESS_SECRET
@@ -24,27 +22,29 @@ services:
         generateValue: true
       - key: COOKIE_SECRET
         generateValue: true
+      - key: SERVER_URL
+        value: ""
       - key: CLOUDINARY_CLOUD_NAME
-        sync: false
+        value: ""
       - key: CLOUDINARY_API_KEY
-        sync: false
+        value: ""
       - key: CLOUDINARY_API_SECRET
-        sync: false
+        value: ""
       - key: RAZORPAY_KEY_ID
-        sync: false
+        value: ""
       - key: RAZORPAY_KEY_SECRET
-        sync: false
+        value: ""
       - key: RAZORPAY_WEBHOOK_SECRET
-        sync: false
+        value: ""
       - key: EMAIL_HOST
-        sync: false
+        value: ""
       - key: EMAIL_PORT
         value: 587
       - key: EMAIL_USER
-        sync: false
+        value: ""
       - key: EMAIL_PASSWORD
-        sync: false
+        value: ""
       - key: EMAIL_FROM
         value: "FoodWeb <noreply@foodweb.app>"
       - key: GOOGLE_MAPS_API_KEY
-        sync: false
+        value: ""
