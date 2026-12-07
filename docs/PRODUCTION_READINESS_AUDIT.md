@@ -202,3 +202,82 @@
 ### Tests Executed & Results (Post-Edit)
 - **Backend Suite (`npm --workspace=server run test`):** `6/6` files passed, `28/28` tests passed (`security.test.js` 6/6, `auth.test.js` 6/6, `services.test.js` 6/6, `phase2.test.js` 4/4, `phase3.test.js` 3/3, `phase4.test.js` 3/3).
 - **Frontend Suite (`npm --workspace=client run test`):** `2/2` files passed, `8/8` tests passed.
+
+### Phase 3 Production Deployment & Live Verification (2026-12-07)
+- **GitHub Commit Pushed:** `8c24e93` (`main` on `https://github.com/asavivek/FoodWeb`)
+- **Vercel Deployment:** `dpl_BBVj51Wex2fnABNey2qfvQ9og9Yf` (`https://foodweb-lpjkzmlx9-asavivek.vercel.app` → `https://foodweb-eight-chi.vercel.app`, status `READY`)
+- **Render Deployment:** `https://foodweb-api-xf1o.onrender.com` (auto-deployed commit `8c24e93` from `main`)
+- **Live Verification Results (Executed Post-Deploy):**
+  - `GET https://foodweb-eight-chi.vercel.app/` & `/restaurants` → `200 OK`
+  - `GET https://foodweb-api-xf1o.onrender.com/api/v1/health` → `200 OK`, `database: "CONNECTED"`, `environment: "production"`
+  - `GET /api/v1/admin/dashboard` (unauthenticated) → `401`
+  - `POST /api/v1/auth/login` (`customer@foodweb.app`) → `200 OK`, `role=CUSTOMER`, `2` `HttpOnly` auth cookies issued
+  - Cross-role RBAC (`CUSTOMER` token) → `/admin/dashboard` (`403`), `/restaurant/orders` (`403`), `/delivery/assignments` (`403`)
+  - `POST /api/v1/auth/change-password` (wrong current password) → `401` (confirming Phase 3 route is live on Render)
+  - `POST /api/v1/auth/refresh` → `200 OK`, rotated `accessToken` & cookies issued
+  - `POST /api/v1/auth/logout` → `200 OK`; subsequent `/auth/refresh` with invalidated cookie → `401`
+- **Admin Password Rotation Status:** Not executed automatically; ready for user approval/execution via `POST /api/v1/auth/change-password` or `node server/src/utils/rotateAdminPassword.js`.
+
+---
+
+## Phase 4 – Database Reliability Audit & Improvements (2026-12-07)
+
+### Database Reliability Gaps Discovered
+1. **Minimal Connection Monitoring, Retries & Shutdown Safety:** `connectDB()` had no retry backoff, connection pool tuning, event lifecycle tracking (`connected`, `reconnected`, `disconnected`, `error`), or credential redaction on connection failures; `server.js` lacked `SIGINT`/`SIGTERM` graceful shutdown for HTTP + Socket.IO + MongoDB.
+2. **Health Endpoint Returned `200 OK` Even When DB Disconnected:** `/api/v1/health` always returned HTTP `200` regardless of `mongoose.connection.readyState`.
+3. **Missing Unique Constraints & Compound Query Indexes:** Concurrent writes could create duplicate `DeliveryAssignment` records per order, duplicate `Refund` records per order, duplicate `Restaurant` profiles per owner, or duplicate per-order `Transaction` rows of the same type. Compound read indexes were also missing on `Order`, `MenuItem`, `Address`, `SupportTicket`, `Refund`, `Restaurant`, `DeliveryAssignment`, and `Transaction`.
+4. **Non-Atomic Multi-Document Writes & State Races:** `createOrder`, `cancelOrder`, `acceptOrder`, `rejectOrder`, `updateRestaurantOrderStatus`, `updateDeliveryOrderStatus`, `createAddress`, and `updateAddress` performed separate read-modify-save sequences and multi-collection writes without conditional state guards or transactions.
+5. **Unhandled DB Network/Timeout Error Mapping:** `MongoNetworkError`, `MongoServerSelectionError`, `MongoTimeoutError`, and `MongoServerError` defaulted to generic unmapped errors instead of HTTP `503` / sanitized responses.
+
+### Improvements Implemented & Files Modified
+- [db.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/config/db.js): Added connection pooling (`maxPoolSize: 20`, `minPoolSize: 2`, `serverSelectionTimeoutMS: 10000`, `socketTimeoutMS: 45000`), retry backoff in `connectDB()`, lifecycle listeners (`connected`, `reconnected`, `disconnected`, `error`), `getDatabaseHealth()`, credential redaction (`mongodb://<redacted>@`), `ensureSafeIndexes()` (safely upgrades legacy non-unique single-field indexes such as `orderId_1`/`ownerId_1` to `unique: true` without `IndexOptionsConflict`), and `runWithOptionalTransaction()` (ACID transactions strictly enforced in `production` with standalone fallback restricted strictly to non-production test/dev environments).
+- [server.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/server.js): Implemented `setupGracefulShutdown()` handling `SIGINT`, `SIGTERM`, `uncaughtException`, and `unhandledRejection` to close Socket.IO -> HTTP -> MongoDB cleanly with a 10s safety timeout, and runs `ensureSafeIndexes([Restaurant, DeliveryAssignment, Refund, Transaction])` at startup.
+- [app.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/app.js): Updated `GET /api/v1/health` to return HTTP `200` (`OK`) when MongoDB is connected and HTTP `503` (`DEGRADED`) when disconnected, exposing non-sensitive `dbState` telemetry only.
+- [errorHandler.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/middleware/errorHandler.js): Mapped transient DB errors (`MongoNetworkError`, `MongoServerSelectionError`, `MongoTimeoutError`, `MongoNetworkTimeoutError`) to HTTP `503`, `MongoServerError` to HTTP `500`, `11000` duplicates to HTTP `409`, and scrubbed connection URIs from error logs.
+- **Model Constraints & Indexes:**
+  - [DeliveryAssignment.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/DeliveryAssignment.js): Enforced unique `orderId` + `{ assignmentStatus: 1, createdAt: -1 }` and `{ deliveryPartnerId: 1, assignmentStatus: 1, createdAt: -1 }`.
+  - [Refund.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Refund.js): Enforced unique `orderId` + `{ status: 1, createdAt: -1 }` and `{ customerId: 1, createdAt: -1 }`.
+  - [Restaurant.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Restaurant.js): Enforced unique `ownerId` + `{ approvalStatus: 1, averageRating: -1, totalReviews: -1 }`.
+  - [Transaction.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Transaction.js): Added partial unique index `{ orderId: 1, type: 1 }` (`partialFilterExpression: { orderId: { $type: 'objectId' } }`) + `{ type: 1, createdAt: -1 }`.
+  - [Order.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Order.js): Added `{ deliveryPartnerId: 1, orderStatus: 1, createdAt: -1 }`.
+  - [MenuItem.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/MenuItem.js): Added `{ restaurantId: 1, categoryId: 1, availability: 1 }` and `{ availability: 1, isBestseller: -1, orderCount: -1 }`.
+  - [Address.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Address.js): Added `{ userId: 1, isDefault: -1, createdAt: -1 }`.
+  - [SupportTicket.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/SupportTicket.js): Added `{ userId: 1, createdAt: -1 }` and `{ status: 1, priority: 1, createdAt: -1 }`.
+- **Atomic & Transactional Controllers:**
+  - [orderController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/orderController.js): Wrapped `createOrder` (`Order` + `Payment` + atomic `$inc`/`$push` `Coupon` update + `MenuItem` count + `Cart` clear) and `cancelOrder` (conditional `findOneAndUpdate` + `Refund`) in `runWithOptionalTransaction()`.
+  - [restaurantOrderController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/restaurantOrderController.js): Updated `acceptOrder`, `rejectOrder`, and `updateRestaurantOrderStatus` with conditional state transitions and `runWithOptionalTransaction()`.
+  - [deliveryController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/deliveryController.js): Updated `updateDeliveryOrderStatus` with conditional state guards and transactional `Order` + `DeliveryAssignment` + `Payment` + `User` + `Transaction` updates.
+  - [userController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/userController.js): Wrapped `createAddress` and `updateAddress` default-address updates in `runWithOptionalTransaction()`.
+- [dbReliability.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/dbReliability.test.js): Added 8 Phase 4 database reliability, index upgrade, production transaction guard, concurrent accept/reject race, shutdown, health-check, and error-redaction tests.
+
+### Pre-Deployment Production Atlas Safety Verification
+- **Unique Index Duplicate Audit (Read-Only Aggregations, Zero Data Modification):**
+  - `DeliveryAssignment.orderId`: `0` documents, `0` duplicate groups (legacy non-unique `orderId_1` flagged for safe upgrade via `ensureSafeIndexes()`).
+  - `Refund.orderId`: `0` documents, `0` duplicate groups (legacy non-unique `orderId_1` flagged for safe upgrade).
+  - `Restaurant.ownerId`: `3` documents, `0` duplicate groups (legacy non-unique `ownerId_1` flagged for safe upgrade).
+  - `Transaction { orderId, type }`: `0` documents, `0` duplicate groups.
+- **Replica-Set Transaction Verification:**
+  - Atlas cluster confirmed as 3-node replica set `atlas-b0g4cd-shard-0` (`isWritablePrimary: true`, `hostsCount: 3`, `logicalSessionTimeoutMinutes: 30`, `txSupported: true`).
+  - `runWithOptionalTransaction()` strictly blocks silent non-transactional fallback when `NODE_ENV === 'production'`, returning HTTP `503` if replica-set transactions are unavailable.
+
+### Backup & Recovery Readiness (MongoDB Atlas)
+- **Live Data Safety:** No production Atlas data was modified, deleted, or reseeded during Phase 4.
+- **M0 Shared Tier Limitations:** Automated Atlas Cloud Backups, snapshot scheduling, and Point-in-Time Restore (oplog replay) are unavailable on the `M0` tier (require paid `M2+`/`M10+`), storage is capped at `512 MB`, and shared compute/IOPS may throttle heavy multi-collection dumps under peak load.
+- **Manual Backup Procedure (Read-Only):**
+  ```bash
+  mongodump --uri="$MONGODB_URI" --db=foodweb --readPreference=secondaryPreferred --archive="foodweb-backup-$(date +%F).gz" --gzip
+  ```
+- **Staging Restore Procedure (Never Overwrite Production):**
+  ```bash
+  mongorestore --uri="$STAGING_MONGODB_URI" --nsFrom="foodweb.*" --nsTo="foodweb_staging.*" --gzip --archive="foodweb-backup-YYYY-MM-DD.gz" --drop
+  ```
+- **Staging Restore Drill Executed (2026-12-07):** Exported a read-only BSON/EJSON snapshot of all `18` Atlas collections (`19,589` bytes, including `6` users, `3` restaurants, `4` categories, `8` menu items, `2` coupons, `5` activity logs, `1` address, `1` cart, `1` platform settings), restored into isolated local staging database `foodweb_staging_restore`, verified `100%` per-collection document count parity (`allCountsMatched: true`), and removed temporary local dump files cleanly.
+
+### Verification & Test Results (Post-Final Edit)
+- **Backend Suite (`npm --workspace=server run test`):** `7/7` test files passed, `36/36` tests passed (`dbReliability.test.js` 8/8, `security.test.js` 6/6, `auth.test.js` 6/6, `services.test.js` 6/6, `phase2.test.js` 4/4, `phase3.test.js` 3/3, `phase4.test.js` 3/3).
+- **Frontend Suite (`npm --workspace=client run test`):** `2/2` files passed, `8/8` tests passed.
+- **Frontend Production Build (`npm --workspace=client run build`):** Succeeded (`dist/assets/index-D3lauj8v.js` built).
+- **Dependency Audit (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
+
+### Remaining Operational Recommendations
+- **External Monitoring & Backup Automation:** Configure uptime alerts on `GET https://foodweb-api-xf1o.onrender.com/api/v1/health` (alert on non-`200` / `503`) and schedule external `mongodump` backups (or upgrade Atlas tier when budget permits).

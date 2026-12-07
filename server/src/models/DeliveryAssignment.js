@@ -6,7 +6,7 @@ const deliveryAssignmentSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Order',
       required: true,
-      index: true,
+      unique: true,
     },
     deliveryPartnerId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -59,5 +59,8 @@ const deliveryAssignmentSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+deliveryAssignmentSchema.index({ assignmentStatus: 1, createdAt: -1 });
+deliveryAssignmentSchema.index({ deliveryPartnerId: 1, assignmentStatus: 1, createdAt: -1 });
 
 export const DeliveryAssignment = mongoose.model('DeliveryAssignment', deliveryAssignmentSchema);

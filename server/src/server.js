@@ -1,23 +1,85 @@
 import http from 'http';
-import { connectDB } from './config/db.js';
+import { connectDB, disconnectDB, ensureSafeIndexes } from './config/db.js';
 import { env, validateSecurityEnv } from './config/env.js';
 import { createApp } from './app.js';
-import { initSocketServer } from './sockets/index.js';
+import { getIO, initSocketServer } from './sockets/index.js';
+import { Restaurant } from './models/Restaurant.js';
+import { DeliveryAssignment } from './models/DeliveryAssignment.js';
+import { Refund } from './models/Refund.js';
+import { Transaction } from './models/Transaction.js';
+
+export function setupGracefulShutdown(httpServer, { onExit } = {}) {
+  let shuttingDown = false;
+
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+
+    if (env.NODE_ENV !== 'test') {
+      console.info(`[Server] Received ${signal}. Closing HTTP, Socket.IO, and MongoDB connections...`);
+    }
+
+    const forceTimer = setTimeout(() => {
+      if (env.NODE_ENV !== 'test') {
+        console.error('[Server] Forced exit after shutdown timeout');
+      }
+      if (onExit) onExit(1);
+      else process.exit(1);
+    }, 10000);
+    forceTimer.unref?.();
+
+    try {
+      const io = getIO();
+      if (io) {
+        await new Promise((resolve) => io.close(() => resolve()));
+      }
+      if (httpServer && httpServer.listening) {
+        await new Promise((resolve) => httpServer.close(() => resolve()));
+      }
+      await disconnectDB();
+      clearTimeout(forceTimer);
+      if (onExit) onExit(0);
+      else process.exit(0);
+    } catch (err) {
+      clearTimeout(forceTimer);
+      console.error('[Server] Error during graceful shutdown:', err?.message);
+      if (onExit) onExit(1);
+      else process.exit(1);
+    }
+  };
+
+  return shutdown;
+}
 
 async function bootstrap() {
   validateSecurityEnv();
   await connectDB();
+  await ensureSafeIndexes([Restaurant, DeliveryAssignment, Refund, Transaction]);
 
   const app = createApp();
   const httpServer = http.createServer(app);
   initSocketServer(httpServer);
+
+  const shutdown = setupGracefulShutdown(httpServer);
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('[UnhandledRejection]', reason instanceof Error ? reason.message : reason);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('[UncaughtException]', err?.message);
+    shutdown('uncaughtException');
+  });
 
   httpServer.listen(env.PORT, '0.0.0.0', () => {
     console.log(`FoodWeb server running in ${env.NODE_ENV} mode on port ${env.PORT}`);
   });
 }
 
-bootstrap().catch((err) => {
-  console.error('Failed to start FoodWeb server:', err.message);
-  process.exit(1);
-});
+if (process.argv[1] && process.argv[1].endsWith('server.js')) {
+  bootstrap().catch((err) => {
+    console.error('Failed to start FoodWeb server:', err.message);
+    process.exit(1);
+  });
+}

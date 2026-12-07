@@ -1,10 +1,10 @@
 import express from 'express';
-import mongoose from 'mongoose';
 import helmet from 'helmet';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import morgan from 'morgan';
 import { env } from './config/env.js';
+import { getDatabaseHealth } from './config/db.js';
 import { apiRateLimiter } from './middleware/rateLimiter.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import authRoutes from './routes/authRoutes.js';
@@ -73,13 +73,20 @@ export function createApp() {
   app.use('/api', apiRateLimiter);
 
   app.get('/api/v1/health', (req, res) => {
-    const dbConnected = mongoose.connection.readyState === 1;
-    res.status(200).json({
-      success: true,
-      message: 'FoodWeb API is healthy',
+    const db = getDatabaseHealth();
+    const statusCode = db.connected ? 200 : 503;
+    res.status(statusCode).json({
+      success: db.connected,
+      message: db.connected ? 'FoodWeb API is healthy' : 'Database connection unavailable',
       data: {
-        status: 'OK',
-        database: dbConnected ? 'CONNECTED' : 'DISCONNECTED',
+        status: db.connected ? 'OK' : 'DEGRADED',
+        database: db.status,
+        dbState: {
+          readyState: db.readyState,
+          reconnectCount: db.reconnectCount,
+          lastConnectedAt: db.lastConnectedAt,
+          lastDisconnectedAt: db.lastDisconnectedAt,
+        },
         environment: env.NODE_ENV,
         timestamp: new Date().toISOString(),
       },

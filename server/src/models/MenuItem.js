@@ -102,5 +102,7 @@ const menuItemSchema = new mongoose.Schema(
 );
 
 menuItemSchema.index({ name: 'text', description: 'text' });
+menuItemSchema.index({ restaurantId: 1, categoryId: 1, availability: 1 });
+menuItemSchema.index({ availability: 1, isBestseller: -1, orderCount: -1 });
 
 export const MenuItem = mongoose.model('MenuItem', menuItemSchema);

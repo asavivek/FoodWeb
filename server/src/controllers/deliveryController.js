@@ -17,6 +17,7 @@ import {
 } from '../utils/constants.js';
 import { createNotification } from '../services/notificationService.js';
 import { emitToOrder } from '../sockets/index.js';
+import { runWithOptionalTransaction } from '../config/db.js';
 
 export const updateAvailabilitySchema = z.object({
   isOnline: z.boolean(),
@@ -213,44 +214,157 @@ export const updateDeliveryOrderStatus = asyncHandler(async (req, res) => {
   ensureApprovedPartner(req.user);
   const { status } = req.body;
 
-  const order = await Order.findOne({
-    _id: req.params.id,
-    deliveryPartnerId: req.user._id,
-  });
-  if (!order) throw new ApiError(404, 'Assigned order not found.');
+  const expectedPrevStatus =
+    status === ORDER_STATUS.PICKED_UP
+      ? ORDER_STATUS.READY_FOR_PICKUP
+      : status === ORDER_STATUS.OUT_FOR_DELIVERY
+        ? ORDER_STATUS.PICKED_UP
+        : status === ORDER_STATUS.DELIVERED
+          ? ORDER_STATUS.OUT_FOR_DELIVERY
+          : null;
 
-  const validTransition =
-    (order.orderStatus === ORDER_STATUS.READY_FOR_PICKUP && status === ORDER_STATUS.PICKED_UP) ||
-    (order.orderStatus === ORDER_STATUS.PICKED_UP &&
-      status === ORDER_STATUS.OUT_FOR_DELIVERY) ||
-    (order.orderStatus === ORDER_STATUS.OUT_FOR_DELIVERY &&
-      status === ORDER_STATUS.DELIVERED);
-
-  if (!validTransition) {
-    throw new ApiError(
-      400,
-      `Invalid delivery status transition from ${order.orderStatus} to ${status}.`
+  const order = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const existing = await Order.findOne(
+      {
+        _id: req.params.id,
+        deliveryPartnerId: req.user._id,
+      },
+      null,
+      sessionOpts
     );
-  }
+    if (!existing) throw new ApiError(404, 'Assigned order not found.');
 
-  order.orderStatus = status;
-  order.statusHistory.push({
-    status,
-    updatedBy: req.user._id,
-    note: `Delivery partner marked ${status.replace(/_/g, ' ')}`,
-  });
+    if (!expectedPrevStatus || existing.orderStatus !== expectedPrevStatus) {
+      throw new ApiError(
+        400,
+        `Invalid delivery status transition from ${existing.orderStatus} to ${status}.`
+      );
+    }
 
-  const assignment = await DeliveryAssignment.findOne({
-    orderId: order._id,
-    deliveryPartnerId: req.user._id,
+    const markCodPaid =
+      status === ORDER_STATUS.DELIVERED && existing.paymentMethod === PAYMENT_METHOD.COD;
+
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: existing._id,
+        deliveryPartnerId: req.user._id,
+        orderStatus: expectedPrevStatus,
+      },
+      {
+        $set: {
+          orderStatus: status,
+          ...(markCodPaid ? { paymentStatus: PAYMENT_STATUS.PAID } : {}),
+        },
+        $push: {
+          statusHistory: {
+            status,
+            updatedBy: req.user._id,
+            note: `Delivery partner marked ${status.replace(/_/g, ' ')}`,
+          },
+        },
+      },
+      { new: true, ...sessionOpts }
+    );
+
+    if (!updatedOrder) {
+      throw new ApiError(409, 'Order status changed concurrently. Please refresh and try again.');
+    }
+
+    const assignment = await DeliveryAssignment.findOne(
+      {
+        orderId: updatedOrder._id,
+        deliveryPartnerId: req.user._id,
+      },
+      null,
+      sessionOpts
+    );
+
+    if (status === ORDER_STATUS.PICKED_UP && assignment) {
+      await DeliveryAssignment.findByIdAndUpdate(
+        assignment._id,
+        { $set: { assignmentStatus: 'PICKED_UP', pickedUpAt: new Date() } },
+        sessionOpts
+      );
+    } else if (status === ORDER_STATUS.OUT_FOR_DELIVERY && assignment) {
+      await DeliveryAssignment.findByIdAndUpdate(
+        assignment._id,
+        { $set: { assignmentStatus: 'OUT_FOR_DELIVERY' } },
+        sessionOpts
+      );
+    } else if (status === ORDER_STATUS.DELIVERED) {
+      if (markCodPaid) {
+        await Payment.findOneAndUpdate(
+          { orderId: updatedOrder._id },
+          {
+            $set: {
+              paymentStatus: 'CAPTURED',
+              transactionReference: `COD-${updatedOrder.orderNumber}`,
+            },
+          },
+          sessionOpts
+        );
+      }
+
+      const earning = assignment?.deliveryEarning || 40;
+      if (assignment) {
+        await DeliveryAssignment.findByIdAndUpdate(
+          assignment._id,
+          { $set: { assignmentStatus: 'DELIVERED', deliveredAt: new Date() } },
+          sessionOpts
+        );
+      }
+
+      await User.findByIdAndUpdate(
+        req.user._id,
+        {
+          $inc: {
+            'deliveryProfile.totalDeliveries': 1,
+            'deliveryProfile.totalEarnings': earning,
+          },
+        },
+        sessionOpts
+      );
+
+      const restaurant = await Restaurant.findById(updatedOrder.restaurantId, null, sessionOpts);
+      const commissionRate = restaurant?.commissionRate ?? 15;
+      const commissionAmount =
+        Math.round(((updatedOrder.subtotal * commissionRate) / 100) * 100) / 100;
+      const restaurantPayout =
+        Math.round((updatedOrder.subtotal - commissionAmount) * 100) / 100;
+
+      await Transaction.insertMany(
+        [
+          {
+            orderId: updatedOrder._id,
+            deliveryPartnerId: req.user._id,
+            type: 'DELIVERY_PAYOUT',
+            amount: earning,
+            description: `Delivery payout for ${updatedOrder.orderNumber}`,
+          },
+          {
+            orderId: updatedOrder._id,
+            restaurantId: updatedOrder.restaurantId,
+            type: 'PLATFORM_COMMISSION',
+            amount: commissionAmount,
+            description: `Platform commission (${commissionRate}%) for ${updatedOrder.orderNumber}`,
+          },
+          {
+            orderId: updatedOrder._id,
+            restaurantId: updatedOrder.restaurantId,
+            type: 'RESTAURANT_PAYOUT',
+            amount: restaurantPayout,
+            description: `Restaurant net payout for ${updatedOrder.orderNumber}`,
+          },
+        ],
+        sessionOpts
+      );
+    }
+
+    return updatedOrder;
   });
 
   if (status === ORDER_STATUS.PICKED_UP) {
-    if (assignment) {
-      assignment.assignmentStatus = 'PICKED_UP';
-      assignment.pickedUpAt = new Date();
-      await assignment.save();
-    }
     emitToOrder(order, SOCKET_EVENTS.DELIVERY_PICKEDUP, {
       orderId: order._id,
       orderStatus: status,
@@ -264,10 +378,6 @@ export const updateDeliveryOrderStatus = asyncHandler(async (req, res) => {
       relatedUrl: `/account/orders/${order._id}`,
     });
   } else if (status === ORDER_STATUS.OUT_FOR_DELIVERY) {
-    if (assignment) {
-      assignment.assignmentStatus = 'OUT_FOR_DELIVERY';
-      await assignment.save();
-    }
     emitToOrder(order, SOCKET_EVENTS.DELIVERY_OUT_FOR_DELIVERY, {
       orderId: order._id,
       orderStatus: status,
@@ -281,57 +391,6 @@ export const updateDeliveryOrderStatus = asyncHandler(async (req, res) => {
       relatedUrl: `/account/orders/${order._id}`,
     });
   } else if (status === ORDER_STATUS.DELIVERED) {
-    if (order.paymentMethod === PAYMENT_METHOD.COD) {
-      order.paymentStatus = PAYMENT_STATUS.PAID;
-      await Payment.findOneAndUpdate(
-        { orderId: order._id },
-        { $set: { paymentStatus: 'CAPTURED', transactionReference: `COD-${order.orderNumber}` } }
-      );
-    }
-
-    const earning = assignment?.deliveryEarning || 40;
-    if (assignment) {
-      assignment.assignmentStatus = 'DELIVERED';
-      assignment.deliveredAt = new Date();
-      await assignment.save();
-    }
-
-    await User.findByIdAndUpdate(req.user._id, {
-      $inc: {
-        'deliveryProfile.totalDeliveries': 1,
-        'deliveryProfile.totalEarnings': earning,
-      },
-    });
-
-    const restaurant = await Restaurant.findById(order.restaurantId);
-    const commissionRate = restaurant?.commissionRate ?? 15;
-    const commissionAmount = Math.round(((order.subtotal * commissionRate) / 100) * 100) / 100;
-    const restaurantPayout = Math.round((order.subtotal - commissionAmount) * 100) / 100;
-
-    await Transaction.insertMany([
-      {
-        orderId: order._id,
-        deliveryPartnerId: req.user._id,
-        type: 'DELIVERY_PAYOUT',
-        amount: earning,
-        description: `Delivery payout for ${order.orderNumber}`,
-      },
-      {
-        orderId: order._id,
-        restaurantId: order.restaurantId,
-        type: 'PLATFORM_COMMISSION',
-        amount: commissionAmount,
-        description: `Platform commission (${commissionRate}%) for ${order.orderNumber}`,
-      },
-      {
-        orderId: order._id,
-        restaurantId: order.restaurantId,
-        type: 'RESTAURANT_PAYOUT',
-        amount: restaurantPayout,
-        description: `Restaurant net payout for ${order.orderNumber}`,
-      },
-    ]);
-
     emitToOrder(order, SOCKET_EVENTS.DELIVERY_DELIVERED, {
       orderId: order._id,
       orderStatus: status,
@@ -346,8 +405,6 @@ export const updateDeliveryOrderStatus = asyncHandler(async (req, res) => {
       relatedUrl: `/account/orders/${order._id}`,
     });
   }
-
-  await order.save();
 
   return sendSuccess(res, {
     message: `Order marked as ${status.replace(/_/g, ' ')}.`,

@@ -17,6 +17,7 @@ import {
 import { createNotification } from '../services/notificationService.js';
 import { emitToOrder, emitToRole } from '../sockets/index.js';
 import { getPlatformSettings } from '../services/pricingService.js';
+import { runWithOptionalTransaction } from '../config/db.js';
 
 export const rejectOrderSchema = z.object({
   reason: z.string().trim().min(3, 'Rejection reason is required').max(300),
@@ -61,23 +62,33 @@ export const listRestaurantOrders = asyncHandler(async (req, res) => {
 
 export const acceptOrder = asyncHandler(async (req, res) => {
   const restaurant = await getOwnedApprovedRestaurant(req.user._id);
-  const order = await Order.findOne({ _id: req.params.id, restaurantId: restaurant._id });
-  if (!order) throw new ApiError(404, 'Order not found.');
+  const order = await Order.findOneAndUpdate(
+    {
+      _id: req.params.id,
+      restaurantId: restaurant._id,
+      orderStatus: ORDER_STATUS.ORDER_PLACED,
+    },
+    {
+      $set: { orderStatus: ORDER_STATUS.RESTAURANT_ACCEPTED },
+      $push: {
+        statusHistory: {
+          status: ORDER_STATUS.RESTAURANT_ACCEPTED,
+          updatedBy: req.user._id,
+          note: 'Order accepted by restaurant',
+        },
+      },
+    },
+    { new: true }
+  );
 
-  if (order.orderStatus !== ORDER_STATUS.ORDER_PLACED) {
+  if (!order) {
+    const existing = await Order.findOne({ _id: req.params.id, restaurantId: restaurant._id });
+    if (!existing) throw new ApiError(404, 'Order not found.');
     throw new ApiError(
       400,
-      `Cannot accept order in ${order.orderStatus.replace(/_/g, ' ')} status.`
+      `Cannot accept order in ${existing.orderStatus.replace(/_/g, ' ')} status.`
     );
   }
-
-  order.orderStatus = ORDER_STATUS.RESTAURANT_ACCEPTED;
-  order.statusHistory.push({
-    status: ORDER_STATUS.RESTAURANT_ACCEPTED,
-    updatedBy: req.user._id,
-    note: 'Order accepted by restaurant',
-  });
-  await order.save();
 
   await createNotification({
     userId: order.customerId,
@@ -101,38 +112,73 @@ export const acceptOrder = asyncHandler(async (req, res) => {
 
 export const rejectOrder = asyncHandler(async (req, res) => {
   const restaurant = await getOwnedApprovedRestaurant(req.user._id);
-  const order = await Order.findOne({ _id: req.params.id, restaurantId: restaurant._id });
-  if (!order) throw new ApiError(404, 'Order not found.');
-
-  if (order.orderStatus !== ORDER_STATUS.ORDER_PLACED) {
-    throw new ApiError(
-      400,
-      `Cannot reject order in ${order.orderStatus.replace(/_/g, ' ')} status.`
+  const order = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const existing = await Order.findOne(
+      { _id: req.params.id, restaurantId: restaurant._id },
+      null,
+      sessionOpts
     );
-  }
+    if (!existing) throw new ApiError(404, 'Order not found.');
 
-  order.orderStatus = ORDER_STATUS.RESTAURANT_REJECTED;
-  order.rejectionReason = req.body.reason;
-  order.statusHistory.push({
-    status: ORDER_STATUS.RESTAURANT_REJECTED,
-    updatedBy: req.user._id,
-    note: `Rejected: ${req.body.reason}`,
+    if (existing.orderStatus !== ORDER_STATUS.ORDER_PLACED) {
+      throw new ApiError(
+        400,
+        `Cannot reject order in ${existing.orderStatus.replace(/_/g, ' ')} status.`
+      );
+    }
+
+    const needsRefund = existing.paymentStatus === PAYMENT_STATUS.PAID;
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: existing._id,
+        restaurantId: restaurant._id,
+        orderStatus: ORDER_STATUS.ORDER_PLACED,
+      },
+      {
+        $set: {
+          orderStatus: ORDER_STATUS.RESTAURANT_REJECTED,
+          rejectionReason: req.body.reason,
+          ...(needsRefund ? { paymentStatus: PAYMENT_STATUS.REFUND_PENDING } : {}),
+        },
+        $push: {
+          statusHistory: {
+            status: ORDER_STATUS.RESTAURANT_REJECTED,
+            updatedBy: req.user._id,
+            note: `Rejected: ${req.body.reason}`,
+          },
+        },
+      },
+      { new: true, ...sessionOpts }
+    );
+
+    if (!updatedOrder) {
+      throw new ApiError(409, 'Order status changed concurrently. Please refresh and try again.');
+    }
+
+    if (needsRefund) {
+      const payment = await Payment.findOne(
+        { orderId: updatedOrder._id, paymentStatus: 'CAPTURED' },
+        null,
+        sessionOpts
+      );
+      await Refund.create(
+        [
+          {
+            orderId: updatedOrder._id,
+            paymentId: payment?._id || null,
+            customerId: updatedOrder.customerId,
+            amount: updatedOrder.total,
+            reason: `Restaurant rejected: ${req.body.reason}`,
+            status: 'PENDING',
+          },
+        ],
+        sessionOpts
+      );
+    }
+
+    return updatedOrder;
   });
-
-  if (order.paymentStatus === PAYMENT_STATUS.PAID) {
-    order.paymentStatus = PAYMENT_STATUS.REFUND_PENDING;
-    const payment = await Payment.findOne({ orderId: order._id, paymentStatus: 'CAPTURED' });
-    await Refund.create({
-      orderId: order._id,
-      paymentId: payment?._id || null,
-      customerId: order.customerId,
-      amount: order.total,
-      reason: `Restaurant rejected: ${req.body.reason}`,
-      status: 'PENDING',
-    });
-  }
-
-  await order.save();
 
   await createNotification({
     userId: order.customerId,
@@ -157,30 +203,79 @@ export const rejectOrder = asyncHandler(async (req, res) => {
 
 export const updateRestaurantOrderStatus = asyncHandler(async (req, res) => {
   const restaurant = await getOwnedApprovedRestaurant(req.user._id);
-  const order = await Order.findOne({ _id: req.params.id, restaurantId: restaurant._id });
-  if (!order) throw new ApiError(404, 'Order not found.');
-
   const { status } = req.body;
-  const validNext =
-    (order.orderStatus === ORDER_STATUS.RESTAURANT_ACCEPTED &&
-      status === ORDER_STATUS.PREPARING) ||
-    (order.orderStatus === ORDER_STATUS.PREPARING &&
-      status === ORDER_STATUS.READY_FOR_PICKUP);
+  const expectedPrevStatus =
+    status === ORDER_STATUS.PREPARING
+      ? ORDER_STATUS.RESTAURANT_ACCEPTED
+      : status === ORDER_STATUS.READY_FOR_PICKUP
+        ? ORDER_STATUS.PREPARING
+        : null;
 
-  if (!validNext) {
-    throw new ApiError(
-      400,
-      `Invalid status transition from ${order.orderStatus} to ${status} for restaurant.`
+  let createdAssignment = null;
+  const settings = status === ORDER_STATUS.READY_FOR_PICKUP ? await getPlatformSettings() : null;
+
+  const order = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const existing = await Order.findOne(
+      { _id: req.params.id, restaurantId: restaurant._id },
+      null,
+      sessionOpts
     );
-  }
+    if (!existing) throw new ApiError(404, 'Order not found.');
 
-  order.orderStatus = status;
-  order.statusHistory.push({
-    status,
-    updatedBy: req.user._id,
-    note: `Updated to ${status.replace(/_/g, ' ')}`,
+    if (!expectedPrevStatus || existing.orderStatus !== expectedPrevStatus) {
+      throw new ApiError(
+        400,
+        `Invalid status transition from ${existing.orderStatus} to ${status} for restaurant.`
+      );
+    }
+
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: existing._id,
+        restaurantId: restaurant._id,
+        orderStatus: expectedPrevStatus,
+      },
+      {
+        $set: { orderStatus: status },
+        $push: {
+          statusHistory: {
+            status,
+            updatedBy: req.user._id,
+            note: `Updated to ${status.replace(/_/g, ' ')}`,
+          },
+        },
+      },
+      { new: true, ...sessionOpts }
+    );
+
+    if (!updatedOrder) {
+      throw new ApiError(409, 'Order status changed concurrently. Please refresh and try again.');
+    }
+
+    if (status === ORDER_STATUS.READY_FOR_PICKUP) {
+      const existingAssignment = await DeliveryAssignment.findOne(
+        { orderId: updatedOrder._id },
+        null,
+        sessionOpts
+      );
+      if (!existingAssignment) {
+        const [assignment] = await DeliveryAssignment.create(
+          [
+            {
+              orderId: updatedOrder._id,
+              assignmentStatus: 'OPEN',
+              deliveryEarning: settings?.deliveryPartnerBasePayout || 40,
+            },
+          ],
+          sessionOpts
+        );
+        createdAssignment = assignment;
+      }
+    }
+
+    return updatedOrder;
   });
-  await order.save();
 
   if (status === ORDER_STATUS.PREPARING) {
     await createNotification({
@@ -198,22 +293,14 @@ export const updateRestaurantOrderStatus = asyncHandler(async (req, res) => {
   }
 
   if (status === ORDER_STATUS.READY_FOR_PICKUP) {
-    const settings = await getPlatformSettings();
-    const existingAssignment = await DeliveryAssignment.findOne({ orderId: order._id });
-    if (!existingAssignment) {
-      const assignment = await DeliveryAssignment.create({
-        orderId: order._id,
-        assignmentStatus: 'OPEN',
-        deliveryEarning: settings.deliveryPartnerBasePayout || 40,
-      });
-
+    if (createdAssignment) {
       emitToRole(ROLES.DELIVERY, SOCKET_EVENTS.DELIVERY_ASSIGNED, {
-        assignmentId: assignment._id,
+        assignmentId: createdAssignment._id,
         orderId: order._id,
         orderNumber: order.orderNumber,
         restaurantName: restaurant.restaurantName,
         city: restaurant.address.city,
-        deliveryEarning: assignment.deliveryEarning,
+        deliveryEarning: createdAssignment.deliveryEarning,
       });
     }
 

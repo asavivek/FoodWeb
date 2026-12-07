@@ -110,4 +110,7 @@ const supportTicketSchema = new mongoose.Schema(
   }
 );
 
+supportTicketSchema.index({ userId: 1, createdAt: -1 });
+supportTicketSchema.index({ status: 1, priority: 1, createdAt: -1 });
+
 export const SupportTicket = mongoose.model('SupportTicket', supportTicketSchema);

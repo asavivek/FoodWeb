@@ -6,7 +6,7 @@ const refundSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Order',
       required: true,
-      index: true,
+      unique: true,
     },
     paymentId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -57,5 +57,8 @@ const refundSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+refundSchema.index({ status: 1, createdAt: -1 });
+refundSchema.index({ customerId: 1, createdAt: -1 });
 
 export const Refund = mongoose.model('Refund', refundSchema);

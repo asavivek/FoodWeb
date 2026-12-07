@@ -23,6 +23,7 @@ import { calculateCartTotals } from '../services/pricingService.js';
 import { createNotification } from '../services/notificationService.js';
 import { emitToOrder } from '../sockets/index.js';
 import { recordActivity } from '../services/activityLogService.js';
+import { runWithOptionalTransaction } from '../config/db.js';
 
 export const createOrderSchema = z.object({
   addressId: z.string().min(1, 'Delivery address is required'),
@@ -79,96 +80,127 @@ export const createOrder = asyncHandler(async (req, res) => {
     );
   }
 
-  const order = await Order.create({
-    orderNumber: generateOrderNumber(),
-    customerId: req.user._id,
-    restaurantId: restaurant._id,
-    items: totals.items.map((item) => ({
-      menuItemId: item.menuItemId,
-      name: item.name,
-      image: item.image,
-      foodType: item.foodType,
-      basePrice: item.basePrice,
-      quantity: item.quantity,
-      selectedCustomizations: item.selectedCustomizations,
-      selectedAddOns: item.selectedAddOns,
-      specialInstructions: item.specialInstructions,
-      unitPrice: item.unitPrice,
-      lineTotal: item.lineTotal,
-    })),
-    deliveryAddress: {
-      label: address.label,
-      recipientName: address.recipientName,
-      phone: address.phone,
-      addressLine: address.addressLine,
-      landmark: address.landmark,
-      city: address.city,
-      state: address.state,
-      postalCode: address.postalCode,
-      coordinates: address.coordinates,
-    },
-    subtotal: totals.subtotal,
-    tax: totals.tax,
-    deliveryFee: totals.deliveryFee,
-    platformFee: totals.platformFee,
-    discount: totals.discount,
-    couponCode: totals.appliedCoupon || '',
-    total: totals.total,
-    paymentMethod,
-    paymentStatus: PAYMENT_STATUS.PENDING,
-    orderStatus: ORDER_STATUS.ORDER_PLACED,
-    specialInstructions,
-    estimatedDeliveryTime: restaurant.estimatedDeliveryTime || 35,
-    statusHistory: [
-      {
-        status: ORDER_STATUS.ORDER_PLACED,
-        updatedBy: req.user._id,
-        note: `Order placed via ${paymentMethod}`,
-      },
-    ],
-  });
+  const order = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const [createdOrder] = await Order.create(
+      [
+        {
+          orderNumber: generateOrderNumber(),
+          customerId: req.user._id,
+          restaurantId: restaurant._id,
+          items: totals.items.map((item) => ({
+            menuItemId: item.menuItemId,
+            name: item.name,
+            image: item.image,
+            foodType: item.foodType,
+            basePrice: item.basePrice,
+            quantity: item.quantity,
+            selectedCustomizations: item.selectedCustomizations,
+            selectedAddOns: item.selectedAddOns,
+            specialInstructions: item.specialInstructions,
+            unitPrice: item.unitPrice,
+            lineTotal: item.lineTotal,
+          })),
+          deliveryAddress: {
+            label: address.label,
+            recipientName: address.recipientName,
+            phone: address.phone,
+            addressLine: address.addressLine,
+            landmark: address.landmark,
+            city: address.city,
+            state: address.state,
+            postalCode: address.postalCode,
+            coordinates: address.coordinates,
+          },
+          subtotal: totals.subtotal,
+          tax: totals.tax,
+          deliveryFee: totals.deliveryFee,
+          platformFee: totals.platformFee,
+          discount: totals.discount,
+          couponCode: totals.appliedCoupon || '',
+          total: totals.total,
+          paymentMethod,
+          paymentStatus: PAYMENT_STATUS.PENDING,
+          orderStatus: ORDER_STATUS.ORDER_PLACED,
+          specialInstructions,
+          estimatedDeliveryTime: restaurant.estimatedDeliveryTime || 35,
+          statusHistory: [
+            {
+              status: ORDER_STATUS.ORDER_PLACED,
+              updatedBy: req.user._id,
+              note: `Order placed via ${paymentMethod}`,
+            },
+          ],
+        },
+      ],
+      sessionOpts
+    );
 
-  if (paymentMethod === PAYMENT_METHOD.COD) {
-    await Payment.create({
-      orderId: order._id,
-      customerId: req.user._id,
-      provider: 'COD',
-      amount: order.total,
-      currency: 'INR',
-      paymentMethod: 'COD',
-      paymentStatus: 'CREATED',
-    });
-  }
-
-  // Track coupon usage atomically
-  if (totals.appliedCoupon) {
-    const coupon = await Coupon.findOne({ code: totals.appliedCoupon });
-    if (coupon) {
-      coupon.usedCount += 1;
-      const existingUserUsage = coupon.usedBy.find(
-        (u) => u.userId.toString() === req.user._id.toString()
+    if (paymentMethod === PAYMENT_METHOD.COD) {
+      await Payment.create(
+        [
+          {
+            orderId: createdOrder._id,
+            customerId: req.user._id,
+            provider: 'COD',
+            amount: createdOrder.total,
+            currency: 'INR',
+            paymentMethod: 'COD',
+            paymentStatus: 'CREATED',
+          },
+        ],
+        sessionOpts
       );
-      if (existingUserUsage) {
-        existingUserUsage.count += 1;
-      } else {
-        coupon.usedBy.push({ userId: req.user._id, count: 1 });
-      }
-      await coupon.save();
     }
-  }
 
-  // Increment dish order counts
-  await Promise.all(
-    totals.items.map((item) =>
-      MenuItem.findByIdAndUpdate(item.menuItemId, { $inc: { orderCount: item.quantity } })
-    )
-  );
+    // Track coupon usage atomically
+    if (totals.appliedCoupon) {
+      const updatedExistingCoupon = await Coupon.findOneAndUpdate(
+        {
+          code: totals.appliedCoupon,
+          'usedBy.userId': req.user._id,
+        },
+        {
+          $inc: { usedCount: 1, 'usedBy.$.count': 1 },
+        },
+        sessionOpts
+      );
 
-  // Clear cart
-  cart.items = [];
-  cart.restaurantId = null;
-  cart.couponCode = '';
-  await cart.save();
+      if (!updatedExistingCoupon) {
+        await Coupon.findOneAndUpdate(
+          {
+            code: totals.appliedCoupon,
+            'usedBy.userId': { $ne: req.user._id },
+          },
+          {
+            $inc: { usedCount: 1 },
+            $push: { usedBy: { userId: req.user._id, count: 1 } },
+          },
+          sessionOpts
+        );
+      }
+    }
+
+    // Increment dish order counts
+    await Promise.all(
+      totals.items.map((item) =>
+        MenuItem.findByIdAndUpdate(
+          item.menuItemId,
+          { $inc: { orderCount: item.quantity } },
+          sessionOpts
+        )
+      )
+    );
+
+    // Clear cart
+    await Cart.findOneAndUpdate(
+      { _id: cart._id },
+      { $set: { items: [], restaurantId: null, couponCode: '' } },
+      sessionOpts
+    );
+
+    return createdOrder;
+  });
 
   // Notifications & Real-Time Broadcast
   await Promise.all([
@@ -280,41 +312,78 @@ export const getOrderById = asyncHandler(async (req, res) => {
 
 export const cancelOrder = asyncHandler(async (req, res) => {
   const { reason } = req.body;
-  const order = await Order.findOne({ _id: req.params.id, customerId: req.user._id });
-  if (!order) throw new ApiError(404, 'Order not found.');
-
   const cancellableStatuses = [ORDER_STATUS.ORDER_PLACED, ORDER_STATUS.RESTAURANT_ACCEPTED];
-  if (!cancellableStatuses.includes(order.orderStatus)) {
-    throw new ApiError(
-      400,
-      `Order cannot be cancelled once it is ${order.orderStatus.replace(/_/g, ' ')}.`
-    );
-  }
-
-  order.orderStatus = ORDER_STATUS.CANCELLED;
-  order.cancellationReason = reason;
-  order.cancelledBy = req.user._id;
-  order.statusHistory.push({
-    status: ORDER_STATUS.CANCELLED,
-    updatedBy: req.user._id,
-    note: `Cancelled by customer: ${reason}`,
-  });
-
   let refund = null;
-  if (order.paymentStatus === PAYMENT_STATUS.PAID) {
-    order.paymentStatus = PAYMENT_STATUS.REFUND_PENDING;
-    const payment = await Payment.findOne({ orderId: order._id, paymentStatus: 'CAPTURED' });
-    refund = await Refund.create({
-      orderId: order._id,
-      paymentId: payment?._id || null,
-      customerId: order.customerId,
-      amount: order.total,
-      reason: `Customer cancellation: ${reason}`,
-      status: 'PENDING',
-    });
-  }
 
-  await order.save();
+  const order = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const existingOrder = await Order.findOne(
+      { _id: req.params.id, customerId: req.user._id },
+      null,
+      sessionOpts
+    );
+    if (!existingOrder) throw new ApiError(404, 'Order not found.');
+
+    if (!cancellableStatuses.includes(existingOrder.orderStatus)) {
+      throw new ApiError(
+        400,
+        `Order cannot be cancelled once it is ${existingOrder.orderStatus.replace(/_/g, ' ')}.`
+      );
+    }
+
+    const needsRefund = existingOrder.paymentStatus === PAYMENT_STATUS.PAID;
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: existingOrder._id,
+        customerId: req.user._id,
+        orderStatus: { $in: cancellableStatuses },
+      },
+      {
+        $set: {
+          orderStatus: ORDER_STATUS.CANCELLED,
+          cancellationReason: reason,
+          cancelledBy: req.user._id,
+          ...(needsRefund ? { paymentStatus: PAYMENT_STATUS.REFUND_PENDING } : {}),
+        },
+        $push: {
+          statusHistory: {
+            status: ORDER_STATUS.CANCELLED,
+            updatedBy: req.user._id,
+            note: `Cancelled by customer: ${reason}`,
+          },
+        },
+      },
+      { new: true, ...sessionOpts }
+    );
+
+    if (!updatedOrder) {
+      throw new ApiError(409, 'Order status changed concurrently. Please refresh and try again.');
+    }
+
+    if (needsRefund) {
+      const payment = await Payment.findOne(
+        { orderId: updatedOrder._id, paymentStatus: 'CAPTURED' },
+        null,
+        sessionOpts
+      );
+      const [createdRefund] = await Refund.create(
+        [
+          {
+            orderId: updatedOrder._id,
+            paymentId: payment?._id || null,
+            customerId: updatedOrder.customerId,
+            amount: updatedOrder.total,
+            reason: `Customer cancellation: ${reason}`,
+            status: 'PENDING',
+          },
+        ],
+        sessionOpts
+      );
+      refund = createdRefund;
+    }
+
+    return updatedOrder;
+  });
 
   const restaurant = await Restaurant.findById(order.restaurantId);
   if (restaurant) {

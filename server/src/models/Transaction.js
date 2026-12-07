@@ -59,4 +59,10 @@ const transactionSchema = new mongoose.Schema(
   }
 );
 
+transactionSchema.index({ type: 1, createdAt: -1 });
+transactionSchema.index(
+  { orderId: 1, type: 1 },
+  { unique: true, partialFilterExpression: { orderId: { $type: 'objectId' } } }
+);
+
 export const Transaction = mongoose.model('Transaction', transactionSchema);

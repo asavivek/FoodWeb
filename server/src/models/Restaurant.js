@@ -15,7 +15,7 @@ const restaurantSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
       required: true,
-      index: true,
+      unique: true,
     },
     restaurantName: {
       type: String,
@@ -161,5 +161,6 @@ const restaurantSchema = new mongoose.Schema(
 
 restaurantSchema.index({ location: '2dsphere' });
 restaurantSchema.index({ restaurantName: 'text', description: 'text', cuisineTypes: 'text' });
+restaurantSchema.index({ approvalStatus: 1, averageRating: -1, totalReviews: -1 });
 
 export const Restaurant = mongoose.model('Restaurant', restaurantSchema);

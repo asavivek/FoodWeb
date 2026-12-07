@@ -6,6 +6,7 @@ import { ApiError } from '../utils/ApiError.js';
 import { sendSuccess } from '../utils/ApiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { deleteImage } from '../services/cloudinaryService.js';
+import { runWithOptionalTransaction } from '../config/db.js';
 
 export const updateProfileSchema = z.object({
   name: z.string().trim().min(2).max(80).optional(),
@@ -82,14 +83,27 @@ export const createAddress = asyncHandler(async (req, res) => {
   const existingCount = await Address.countDocuments({ userId: req.user._id });
   const shouldBeDefault = req.body.isDefault || existingCount === 0;
 
-  if (shouldBeDefault) {
-    await Address.updateMany({ userId: req.user._id }, { $set: { isDefault: false } });
-  }
+  const address = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    if (shouldBeDefault) {
+      await Address.updateMany(
+        { userId: req.user._id },
+        { $set: { isDefault: false } },
+        sessionOpts
+      );
+    }
 
-  const address = await Address.create({
-    ...req.body,
-    userId: req.user._id,
-    isDefault: shouldBeDefault,
+    const [created] = await Address.create(
+      [
+        {
+          ...req.body,
+          userId: req.user._id,
+          isDefault: shouldBeDefault,
+        },
+      ],
+      sessionOpts
+    );
+    return created;
   });
 
   return sendSuccess(res, {
@@ -100,18 +114,27 @@ export const createAddress = asyncHandler(async (req, res) => {
 });
 
 export const updateAddress = asyncHandler(async (req, res) => {
-  const address = await Address.findOne({ _id: req.params.id, userId: req.user._id });
-  if (!address) throw new ApiError(404, 'Address not found.');
-
-  if (req.body.isDefault) {
-    await Address.updateMany(
-      { userId: req.user._id, _id: { $ne: address._id } },
-      { $set: { isDefault: false } }
+  const address = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const existing = await Address.findOne(
+      { _id: req.params.id, userId: req.user._id },
+      null,
+      sessionOpts
     );
-  }
+    if (!existing) throw new ApiError(404, 'Address not found.');
 
-  Object.assign(address, req.body);
-  await address.save();
+    if (req.body.isDefault) {
+      await Address.updateMany(
+        { userId: req.user._id, _id: { $ne: existing._id } },
+        { $set: { isDefault: false } },
+        sessionOpts
+      );
+    }
+
+    Object.assign(existing, req.body);
+    await existing.save(sessionOpts);
+    return existing;
+  });
 
   return sendSuccess(res, {
     message: 'Address updated successfully.',
