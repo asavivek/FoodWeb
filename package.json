@@ -1,0 +1,26 @@
+{
+  "name": "foodweb-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "FoodWeb - Full-Stack Online Food Ordering and Delivery Platform",
+  "workspaces": [
+    "client",
+    "server"
+  ],
+  "scripts": {
+    "dev": "concurrently -n SERVER,CLIENT -c blue,orange \"npm --workspace=server run dev\" \"npm --workspace=client run dev\"",
+    "dev:preview": "concurrently -n SERVER,CLIENT -c blue,orange \"npm --workspace=server run dev:preview\" \"npm --workspace=client run dev -- --host\"",
+    "dev:server": "npm --workspace=server run dev",
+    "dev:client": "npm --workspace=client run dev",
+    "build": "npm --workspace=client run build",
+    "start": "npm --workspace=server run start",
+    "seed": "npm --workspace=server run seed",
+    "test": "npm --workspace=server run test && npm --workspace=client run test",
+    "test:server": "npm --workspace=server run test",
+    "test:client": "npm --workspace=client run test",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

@@ -1,0 +1,381 @@
+import crypto from 'crypto';
+import { z } from 'zod';
+import { Address } from '../models/Address.js';
+import { Cart } from '../models/Cart.js';
+import { Coupon } from '../models/Coupon.js';
+import { MenuItem } from '../models/MenuItem.js';
+import { Order } from '../models/Order.js';
+import { Payment } from '../models/Payment.js';
+import { Refund } from '../models/Refund.js';
+import { Restaurant } from '../models/Restaurant.js';
+import { ApiError } from '../utils/ApiError.js';
+import { sendSuccess } from '../utils/ApiResponse.js';
+import { asyncHandler } from '../utils/asyncHandler.js';
+import {
+  APPROVAL_STATUS,
+  ORDER_STATUS,
+  PAYMENT_METHOD,
+  PAYMENT_STATUS,
+  ROLES,
+  SOCKET_EVENTS,
+} from '../utils/constants.js';
+import { calculateCartTotals } from '../services/pricingService.js';
+import { createNotification } from '../services/notificationService.js';
+import { emitToOrder } from '../sockets/index.js';
+import { recordActivity } from '../services/activityLogService.js';
+
+export const createOrderSchema = z.object({
+  addressId: z.string().min(1, 'Delivery address is required'),
+  paymentMethod: z.enum([PAYMENT_METHOD.COD, PAYMENT_METHOD.RAZORPAY]),
+  specialInstructions: z.string().trim().max(400).optional().default(''),
+});
+
+export const cancelOrderSchema = z.object({
+  reason: z.string().trim().min(3, 'Cancellation reason is required').max(300),
+});
+
+function generateOrderNumber() {
+  const datePart = new Date().toISOString().slice(2, 10).replace(/-/g, '');
+  const randPart = crypto.randomBytes(3).toString('hex').toUpperCase();
+  return `FW-${datePart}-${randPart}`;
+}
+
+export const createOrder = asyncHandler(async (req, res) => {
+  const { addressId, paymentMethod, specialInstructions } = req.body;
+
+  const [cart, address] = await Promise.all([
+    Cart.findOne({ userId: req.user._id }),
+    Address.findOne({ _id: addressId, userId: req.user._id }),
+  ]);
+
+  if (!cart || cart.items.length === 0) {
+    throw new ApiError(400, 'Your cart is empty.');
+  }
+  if (!address) {
+    throw new ApiError(404, 'Selected delivery address was not found.');
+  }
+
+  const restaurant = await Restaurant.findById(cart.restaurantId);
+  if (!restaurant || restaurant.approvalStatus !== APPROVAL_STATUS.APPROVED) {
+    throw new ApiError(400, 'This restaurant is currently unavailable.');
+  }
+  if (!restaurant.isOpen || !restaurant.isDeliveryAvailable) {
+    throw new ApiError(400, `${restaurant.restaurantName} is currently closed or not delivering.`);
+  }
+
+  // Server-authoritative recalculation with strict availability check
+  const totals = await calculateCartTotals({
+    items: cart.items,
+    restaurant,
+    couponCode: cart.couponCode,
+    userId: req.user._id,
+    strictAvailability: true,
+  });
+
+  if (totals.subtotal < restaurant.minimumOrder) {
+    throw new ApiError(
+      400,
+      `Minimum order amount for ${restaurant.restaurantName} is ₹${restaurant.minimumOrder}.`
+    );
+  }
+
+  const order = await Order.create({
+    orderNumber: generateOrderNumber(),
+    customerId: req.user._id,
+    restaurantId: restaurant._id,
+    items: totals.items.map((item) => ({
+      menuItemId: item.menuItemId,
+      name: item.name,
+      image: item.image,
+      foodType: item.foodType,
+      basePrice: item.basePrice,
+      quantity: item.quantity,
+      selectedCustomizations: item.selectedCustomizations,
+      selectedAddOns: item.selectedAddOns,
+      specialInstructions: item.specialInstructions,
+      unitPrice: item.unitPrice,
+      lineTotal: item.lineTotal,
+    })),
+    deliveryAddress: {
+      label: address.label,
+      recipientName: address.recipientName,
+      phone: address.phone,
+      addressLine: address.addressLine,
+      landmark: address.landmark,
+      city: address.city,
+      state: address.state,
+      postalCode: address.postalCode,
+      coordinates: address.coordinates,
+    },
+    subtotal: totals.subtotal,
+    tax: totals.tax,
+    deliveryFee: totals.deliveryFee,
+    platformFee: totals.platformFee,
+    discount: totals.discount,
+    couponCode: totals.appliedCoupon || '',
+    total: totals.total,
+    paymentMethod,
+    paymentStatus: PAYMENT_STATUS.PENDING,
+    orderStatus: ORDER_STATUS.ORDER_PLACED,
+    specialInstructions,
+    estimatedDeliveryTime: restaurant.estimatedDeliveryTime || 35,
+    statusHistory: [
+      {
+        status: ORDER_STATUS.ORDER_PLACED,
+        updatedBy: req.user._id,
+        note: `Order placed via ${paymentMethod}`,
+      },
+    ],
+  });
+
+  if (paymentMethod === PAYMENT_METHOD.COD) {
+    await Payment.create({
+      orderId: order._id,
+      customerId: req.user._id,
+      provider: 'COD',
+      amount: order.total,
+      currency: 'INR',
+      paymentMethod: 'COD',
+      paymentStatus: 'CREATED',
+    });
+  }
+
+  // Track coupon usage atomically
+  if (totals.appliedCoupon) {
+    const coupon = await Coupon.findOne({ code: totals.appliedCoupon });
+    if (coupon) {
+      coupon.usedCount += 1;
+      const existingUserUsage = coupon.usedBy.find(
+        (u) => u.userId.toString() === req.user._id.toString()
+      );
+      if (existingUserUsage) {
+        existingUserUsage.count += 1;
+      } else {
+        coupon.usedBy.push({ userId: req.user._id, count: 1 });
+      }
+      await coupon.save();
+    }
+  }
+
+  // Increment dish order counts
+  await Promise.all(
+    totals.items.map((item) =>
+      MenuItem.findByIdAndUpdate(item.menuItemId, { $inc: { orderCount: item.quantity } })
+    )
+  );
+
+  // Clear cart
+  cart.items = [];
+  cart.restaurantId = null;
+  cart.couponCode = '';
+  await cart.save();
+
+  // Notifications & Real-Time Broadcast
+  await Promise.all([
+    createNotification({
+      userId: req.user._id,
+      title: 'Order Placed',
+      message: `Order ${order.orderNumber} has been sent to ${restaurant.restaurantName}.`,
+      category: 'ORDER_CONFIRMATION',
+      relatedOrderId: order._id,
+      relatedUrl: `/account/orders/${order._id}`,
+      emailTo: req.user.email,
+    }),
+    createNotification({
+      userId: restaurant.ownerId,
+      title: 'New Incoming Order!',
+      message: `Order ${order.orderNumber} (₹${order.total}) awaiting your confirmation.`,
+      category: 'ORDER_CONFIRMATION',
+      relatedOrderId: order._id,
+      relatedUrl: `/restaurant/orders/${order._id}`,
+    }),
+  ]);
+
+  emitToOrder(order, SOCKET_EVENTS.ORDER_PLACED, {
+    orderId: order._id,
+    orderNumber: order.orderNumber,
+    orderStatus: order.orderStatus,
+    total: order.total,
+  });
+
+  await recordActivity({
+    actorId: req.user._id,
+    actorRole: req.user.role,
+    action: 'ORDER_PLACED',
+    targetType: 'Order',
+    targetId: order._id,
+    req,
+  });
+
+  return sendSuccess(res, {
+    statusCode: 201,
+    message: 'Order placed successfully!',
+    data: { order },
+  });
+});
+
+export const listMyOrders = asyncHandler(async (req, res) => {
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(30, Math.max(1, Number(req.query.limit) || 10));
+  const skip = (page - 1) * limit;
+
+  const [orders, total] = await Promise.all([
+    Order.find({ customerId: req.user._id })
+      .populate('restaurantId', 'restaurantName slug logo address estimatedDeliveryTime')
+      .populate('deliveryPartnerId', 'name phone')
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit),
+    Order.countDocuments({ customerId: req.user._id }),
+  ]);
+
+  return sendSuccess(res, {
+    message: 'Orders fetched.',
+    data: { orders },
+    meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
+  });
+});
+
+export const getOrderById = asyncHandler(async (req, res) => {
+  const order = await Order.findById(req.params.id)
+    .populate('restaurantId', 'restaurantName slug logo address location phone ownerId')
+    .populate('customerId', 'name email phone')
+    .populate('deliveryPartnerId', 'name phone deliveryProfile.vehicleType deliveryProfile.vehicleNumber deliveryProfile.currentLocation');
+
+  if (!order) throw new ApiError(404, 'Order not found.');
+
+  const uid = req.user._id.toString();
+  const isAdmin = req.user.role === ROLES.ADMIN;
+  const isCustomer = order.customerId?._id?.toString() === uid;
+  const isRestaurantOwner = order.restaurantId?.ownerId?.toString() === uid;
+  const isDeliveryPartner = order.deliveryPartnerId?._id?.toString() === uid;
+
+  if (!isAdmin && !isCustomer && !isRestaurantOwner && !isDeliveryPartner) {
+    throw new ApiError(403, 'You do not have permission to view this order.');
+  }
+
+  // Strip delivery partner live GPS unless actively in transit or authorized
+  const safeOrder = order.toObject();
+  const activeDeliveryStatuses = [ORDER_STATUS.PICKED_UP, ORDER_STATUS.OUT_FOR_DELIVERY];
+  if (
+    safeOrder.deliveryPartnerId?.deliveryProfile &&
+    !activeDeliveryStatuses.includes(order.orderStatus) &&
+    !isAdmin &&
+    !isDeliveryPartner
+  ) {
+    delete safeOrder.deliveryPartnerId.deliveryProfile.currentLocation;
+  }
+
+  return sendSuccess(res, {
+    message: 'Order details fetched.',
+    data: { order: safeOrder },
+  });
+});
+
+export const cancelOrder = asyncHandler(async (req, res) => {
+  const { reason } = req.body;
+  const order = await Order.findOne({ _id: req.params.id, customerId: req.user._id });
+  if (!order) throw new ApiError(404, 'Order not found.');
+
+  const cancellableStatuses = [ORDER_STATUS.ORDER_PLACED, ORDER_STATUS.RESTAURANT_ACCEPTED];
+  if (!cancellableStatuses.includes(order.orderStatus)) {
+    throw new ApiError(
+      400,
+      `Order cannot be cancelled once it is ${order.orderStatus.replace(/_/g, ' ')}.`
+    );
+  }
+
+  order.orderStatus = ORDER_STATUS.CANCELLED;
+  order.cancellationReason = reason;
+  order.cancelledBy = req.user._id;
+  order.statusHistory.push({
+    status: ORDER_STATUS.CANCELLED,
+    updatedBy: req.user._id,
+    note: `Cancelled by customer: ${reason}`,
+  });
+
+  let refund = null;
+  if (order.paymentStatus === PAYMENT_STATUS.PAID) {
+    order.paymentStatus = PAYMENT_STATUS.REFUND_PENDING;
+    const payment = await Payment.findOne({ orderId: order._id, paymentStatus: 'CAPTURED' });
+    refund = await Refund.create({
+      orderId: order._id,
+      paymentId: payment?._id || null,
+      customerId: order.customerId,
+      amount: order.total,
+      reason: `Customer cancellation: ${reason}`,
+      status: 'PENDING',
+    });
+  }
+
+  await order.save();
+
+  const restaurant = await Restaurant.findById(order.restaurantId);
+  if (restaurant) {
+    await createNotification({
+      userId: restaurant.ownerId,
+      title: 'Order Cancelled',
+      message: `Order ${order.orderNumber} was cancelled by the customer.`,
+      category: 'ORDER_REJECTED',
+      relatedOrderId: order._id,
+      relatedUrl: `/restaurant/orders/${order._id}`,
+    });
+  }
+
+  emitToOrder(order, SOCKET_EVENTS.ORDER_CANCELLED, {
+    orderId: order._id,
+    orderStatus: order.orderStatus,
+    reason,
+  });
+
+  return sendSuccess(res, {
+    message: 'Order cancelled successfully.',
+    data: { order, refund },
+  });
+});
+
+export const reorderPastOrder = asyncHandler(async (req, res) => {
+  const order = await Order.findOne({ _id: req.params.id, customerId: req.user._id });
+  if (!order) throw new ApiError(404, 'Order not found.');
+
+  const restaurant = await Restaurant.findById(order.restaurantId);
+  if (!restaurant || restaurant.approvalStatus !== APPROVAL_STATUS.APPROVED) {
+    throw new ApiError(400, 'This restaurant is currently unavailable.');
+  }
+
+  const cart =
+    (await Cart.findOne({ userId: req.user._id })) ||
+    new Cart({ userId: req.user._id, items: [] });
+
+  cart.restaurantId = restaurant._id;
+  cart.couponCode = '';
+  cart.items = [];
+
+  for (const snap of order.items) {
+    const dbItem = await MenuItem.findById(snap.menuItemId);
+    if (dbItem && dbItem.availability) {
+      cart.items.push({
+        menuItemId: dbItem._id,
+        name: dbItem.name,
+        image: dbItem.image?.url || '',
+        basePrice: dbItem.price,
+        quantity: snap.quantity,
+        selectedCustomizations: snap.selectedCustomizations || [],
+        selectedAddOns: snap.selectedAddOns || [],
+        specialInstructions: snap.specialInstructions || '',
+        unitPrice: snap.unitPrice,
+        lineTotal: snap.unitPrice * snap.quantity,
+      });
+    }
+  }
+
+  if (cart.items.length === 0) {
+    throw new ApiError(400, 'None of the items from this order are currently available.');
+  }
+
+  await cart.save();
+  return sendSuccess(res, {
+    message: 'Items added to your cart!',
+    data: { itemCount: cart.items.length },
+  });
+});

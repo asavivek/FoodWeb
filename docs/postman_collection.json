@@ -1,0 +1,65 @@
+{
+  "info": {
+    "name": "FoodWeb API v1",
+    "_postman_id": "foodweb-api-v1-collection",
+    "description": "Complete REST API collection for FoodWeb Food Ordering & Delivery Platform",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:5000/api/v1" },
+    { "key": "accessToken", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "Health Check",
+      "request": { "method": "GET", "url": "{{baseUrl}}/health" }
+    },
+    {
+      "name": "Auth - Login",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/auth/login",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"email\": \"customer@foodweb.app\",\n  \"password\": \"Customer@123\"\n}"
+        }
+      }
+    },
+    {
+      "name": "Restaurants - List Approved",
+      "request": { "method": "GET", "url": "{{baseUrl}}/restaurants" }
+    },
+    {
+      "name": "Cart - Get Server Cart",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/cart",
+        "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }]
+      }
+    },
+    {
+      "name": "Orders - Place Order (COD)",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/orders",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Authorization", "value": "Bearer {{accessToken}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"addressId\": \"<ADDRESS_ID>\",\n  \"paymentMethod\": \"COD\"\n}"
+        }
+      }
+    },
+    {
+      "name": "Admin - Analytics Overview",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/admin/analytics",
+        "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }]
+      }
+    }
+  ]
+}
