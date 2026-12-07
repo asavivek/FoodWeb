@@ -31,6 +31,8 @@ coverage/
 playwright-report/
 test-results/
 .nyc_output/
+.vercel/
+client/.vercel/
 
 # IDE & OS
 .DS_Store
