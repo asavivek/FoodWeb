@@ -18,7 +18,7 @@ export function RestaurantDetailPage() {
   const [dishSearch, setDishSearch] = useState('');
   const [selectedDish, setSelectedDish] = useState(null);
 
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['restaurant-detail', slug],
     queryFn: async () => {
       const res = await api.get(`/restaurants/${slug}`);
@@ -49,18 +49,33 @@ export function RestaurantDetailPage() {
   }
 
   if (error || !data?.restaurant) {
+    const isNotFound = error?.response?.status === 404 || (!error && !data?.restaurant);
     return (
       <div className="mx-auto max-w-2xl px-4 py-16 text-center">
-        <h1 className="font-display text-2xl font-bold text-charcoal">Restaurant not found</h1>
-        <p className="mt-2 text-sm text-stone-500">It may be closed or awaiting approval.</p>
-        <Link to="/restaurants" className="btn-primary mt-6">
-          Browse Restaurants
-        </Link>
+        <h1 className="font-display text-2xl font-bold text-charcoal">
+          {isNotFound ? 'Restaurant not found' : 'Unable to load restaurant'}
+        </h1>
+        <p className="mt-2 text-sm text-stone-500">
+          {isNotFound
+            ? 'It may be closed or awaiting approval.'
+            : 'Please check your connection and try again.'}
+        </p>
+        <div className="mt-6 flex justify-center gap-3">
+          {!isNotFound && (
+            <button type="button" onClick={() => refetch()} className="btn-primary">
+              Retry
+            </button>
+          )}
+          <Link to="/restaurants" className={isNotFound ? 'btn-primary' : 'btn-secondary'}>
+            Browse Restaurants
+          </Link>
+        </div>
       </div>
     );
   }
 
   const { restaurant, categories, menuItems, reviews } = data;
+  const canOrderFromRestaurant = restaurant.isOpen && restaurant.isDeliveryAvailable !== false;
   const isFav = (user?.favourites || []).some((id) => id === restaurant._id);
 
   const filteredItems = (menuItems || []).filter((item) => {
@@ -142,6 +157,11 @@ export function RestaurantDetailPage() {
 
       {/* Menu Controls */}
       <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6">
+        {!canOrderFromRestaurant && (
+          <div className="mb-6 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-medium text-amber-800">
+            This kitchen is currently closed or has paused deliveries. Ordering is temporarily unavailable.
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-200 pb-4">
           <div className="flex items-center gap-2">
             {['ALL', 'VEG', 'NON_VEG'].map((f) => (
@@ -235,12 +255,14 @@ export function RestaurantDetailPage() {
                         />
                         <button
                           type="button"
-                          disabled={!item.availability || !restaurant.isOpen}
+                          disabled={!item.availability || !canOrderFromRestaurant}
                           onClick={() => handleAddClick(item)}
                           className="btn-primary w-full py-1.5 text-xs"
                         >
                           {!item.availability ? (
                             'Sold Out'
+                          ) : !canOrderFromRestaurant ? (
+                            'Closed'
                           ) : (
                             <>
                               <Plus className="h-3.5 w-3.5" />

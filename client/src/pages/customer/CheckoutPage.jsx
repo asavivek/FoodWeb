@@ -2,10 +2,17 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
-import { MapPin, CreditCard, Banknote, ShieldCheck, ArrowRight } from 'lucide-react';
+import { MapPin, CreditCard, Banknote, ShieldCheck, ArrowRight, AlertTriangle } from 'lucide-react';
 import { api, getApiErrorMessage } from '../../services/api';
 import { useCartStore } from '../../store/cartStore';
 import { useAuthStore } from '../../store/authStore';
+
+function generateIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return crypto.randomUUID();
+  }
+  return `fw-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function loadRazorpayScript() {
   return new Promise((resolve) => {
@@ -27,8 +34,14 @@ export function CheckoutPage() {
   const [paymentMethod, setPaymentMethod] = useState('COD');
   const [specialInstructions, setSpecialInstructions] = useState('');
   const [placing, setPlacing] = useState(false);
+  const [idempotencyKey, setIdempotencyKey] = useState(() => generateIdempotencyKey());
 
-  const { data: addresses = [], isLoading: loadingAddr } = useQuery({
+  const {
+    data: addresses = [],
+    isLoading: loadingAddr,
+    isError: addrError,
+    refetch: refetchAddr,
+  } = useQuery({
     queryKey: ['addresses'],
     queryFn: async () => {
       const res = await api.get('/users/addresses');
@@ -51,9 +64,26 @@ export function CheckoutPage() {
     }
   }, [addresses, selectedAddressId]);
 
+  useEffect(() => {
+    setIdempotencyKey(generateIdempotencyKey());
+  }, [cart?.subtotal, cart?.items?.length, selectedAddressId, paymentMethod]);
+
+  const hasUnavailableItems = (cart?.items || []).some((item) => item.availability === false);
+  const minOrder = cart?.restaurant?.minimumOrder || 0;
+  const belowMinOrder = minOrder > 0 && (cart?.subtotal || 0) < minOrder;
+
   const handlePlaceOrder = async () => {
+    if (placing) return;
     if (!selectedAddressId) {
       toast.error('Please select or add a delivery address.');
+      return;
+    }
+    if (hasUnavailableItems) {
+      toast.error('Remove out-of-stock items from your cart before placing the order.');
+      return;
+    }
+    if (belowMinOrder) {
+      toast.error(`Minimum order amount is ₹${minOrder}.`);
       return;
     }
 
@@ -63,6 +93,7 @@ export function CheckoutPage() {
         addressId: selectedAddressId,
         paymentMethod,
         specialInstructions,
+        idempotencyKey,
       });
       const order = orderRes.data.data.order;
 
@@ -162,6 +193,13 @@ export function CheckoutPage() {
 
             {loadingAddr ? (
               <div className="mt-4 h-24 animate-pulse rounded-xl bg-stone-200" />
+            ) : addrError ? (
+              <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-danger">
+                Could not load your saved addresses.{' '}
+                <button type="button" onClick={() => refetchAddr()} className="font-bold underline">
+                  Retry
+                </button>
+              </div>
             ) : addresses.length === 0 ? (
               <div className="mt-4 rounded-xl border border-dashed border-stone-300 p-4 text-sm text-stone-500">
                 No saved addresses.{' '}
@@ -297,9 +335,20 @@ export function CheckoutPage() {
               </div>
             </div>
 
+            {(hasUnavailableItems || belowMinOrder) && (
+              <div className="mt-4 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs font-medium text-amber-800">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>
+                  {hasUnavailableItems
+                    ? 'Cart contains out-of-stock items. Return to cart to remove them.'
+                    : `Minimum order for this restaurant is ₹${minOrder}.`}
+                </span>
+              </div>
+            )}
+
             <button
               type="button"
-              disabled={placing || !selectedAddressId}
+              disabled={placing || !selectedAddressId || hasUnavailableItems || belowMinOrder}
               onClick={handlePlaceOrder}
               className="btn-primary mt-6 w-full py-3.5"
             >

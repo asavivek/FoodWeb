@@ -95,6 +95,9 @@ export const addCartItem = asyncHandler(async (req, res) => {
   if (!restaurant || restaurant.approvalStatus !== APPROVAL_STATUS.APPROVED) {
     throw new ApiError(400, 'This restaurant is currently unavailable for ordering.');
   }
+  if (!restaurant.isOpen || !restaurant.isDeliveryAvailable) {
+    throw new ApiError(400, `${restaurant.restaurantName} is currently closed or not delivering.`);
+  }
 
   const { unitPrice, resolvedCustomizations, resolvedAddOns } = resolveMenuItemSelections(
     menuItem,
@@ -187,6 +190,10 @@ export const updateCartItemQuantity = asyncHandler(async (req, res) => {
   if (quantity <= 0) {
     item.deleteOne();
   } else {
+    const dbItem = await MenuItem.findById(item.menuItemId);
+    if (!dbItem || !dbItem.availability) {
+      throw new ApiError(400, `"${item.name}" is currently unavailable.`);
+    }
     item.quantity = quantity;
     item.lineTotal = item.unitPrice * quantity;
   }

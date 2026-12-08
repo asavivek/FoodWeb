@@ -23,10 +23,12 @@ function saveGuestCart(cart) {
   }
 }
 
-function computeGuestTotals(items) {
-  const subtotal = items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
+function computeGuestTotals(items, restaurant = null) {
+  const subtotal = Math.round(items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0) * 100) / 100;
   const tax = Math.round(subtotal * 0.05 * 100) / 100;
-  const deliveryFee = subtotal === 0 ? 0 : subtotal >= 499 ? 0 : 35;
+  const baseFee = restaurant?.deliverySettings?.baseFee ?? 35;
+  const freeAbove = restaurant?.deliverySettings?.freeDeliveryAbove ?? 499;
+  const deliveryFee = subtotal === 0 ? 0 : subtotal >= freeAbove ? 0 : baseFee;
   const platformFee = subtotal === 0 ? 0 : 5;
   const total = Math.round((subtotal + tax + deliveryFee + platformFee) * 100) / 100;
   return { subtotal, discount: 0, tax, deliveryFee, platformFee, total };
@@ -58,7 +60,7 @@ export const useCartStore = create((set, get) => ({
     const { isAuthenticated, user } = useAuthStore.getState();
     if (!isAuthenticated || user?.role !== 'CUSTOMER') {
       const guest = loadGuestCart();
-      set({ cart: { ...guest, ...computeGuestTotals(guest.items || []) } });
+      set({ cart: { ...guest, ...computeGuestTotals(guest.items || [], guest.restaurant) } });
       return;
     }
 
@@ -70,19 +72,30 @@ export const useCartStore = create((set, get) => ({
       let serverCart = res.data.data.cart;
 
       if (guest.items?.length > 0 && (!serverCart.items || serverCart.items.length === 0)) {
+        let skipped = 0;
         for (const gi of guest.items) {
-          await api.post('/cart/items', {
-            menuItemId: gi.menuItemId,
-            quantity: gi.quantity,
-            selectedCustomizations: gi.selectedCustomizations || [],
-            selectedAddOns: gi.selectedAddOns || [],
-            specialInstructions: gi.specialInstructions || '',
-            replaceCart: false,
-          });
+          try {
+            await api.post('/cart/items', {
+              menuItemId: gi.menuItemId,
+              quantity: gi.quantity,
+              selectedCustomizations: gi.selectedCustomizations || [],
+              selectedAddOns: gi.selectedAddOns || [],
+              specialInstructions: gi.specialInstructions || '',
+              replaceCart: false,
+            });
+          } catch {
+            skipped += 1;
+          }
         }
         localStorage.removeItem(GUEST_CART_KEY);
+        if (skipped > 0) {
+          toast.error(`${skipped} item(s) could not be synced because they are unavailable.`);
+        }
         const synced = await api.get('/cart');
         serverCart = synced.data.data.cart;
+      } else if (guest.items?.length > 0 && serverCart.items?.length > 0) {
+        // Avoid leaving orphaned guest cart items after signing into an account with an active cart
+        localStorage.removeItem(GUEST_CART_KEY);
       }
 
       set({ cart: serverCart, isLoading: false });
@@ -153,14 +166,17 @@ export const useCartStore = create((set, get) => ({
         lineTotal: unitPrice * quantity,
       };
       baseItems.push(newItem);
+      const restaurantMeta = {
+        _id: restaurant._id,
+        restaurantName: restaurant.restaurantName,
+        slug: restaurant.slug,
+        deliverySettings: restaurant.deliverySettings,
+        minimumOrder: restaurant.minimumOrder,
+      };
       const nextCart = {
-        restaurant: {
-          _id: restaurant._id,
-          restaurantName: restaurant.restaurantName,
-          slug: restaurant.slug,
-        },
+        restaurant: restaurantMeta,
         items: baseItems,
-        ...computeGuestTotals(baseItems),
+        ...computeGuestTotals(baseItems, restaurantMeta),
       };
       saveGuestCart(nextCart);
       set({ cart: nextCart });
@@ -226,7 +242,7 @@ export const useCartStore = create((set, get) => ({
       const nextCart = {
         restaurant: items.length > 0 ? current.restaurant : null,
         items,
-        ...computeGuestTotals(items),
+        ...computeGuestTotals(items, items.length > 0 ? current.restaurant : null),
       };
       saveGuestCart(nextCart);
       set({ cart: nextCart });

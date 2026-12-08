@@ -134,6 +134,12 @@ const orderSchema = new mongoose.Schema(
     },
     cancellationReason: { type: String, default: '' },
     rejectionReason: { type: String, default: '' },
+    idempotencyKey: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+      default: undefined,
+    },
     cancelledBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
@@ -161,5 +167,9 @@ orderSchema.index({ createdAt: -1 });
 orderSchema.index({ restaurantId: 1, orderStatus: 1, createdAt: -1 });
 orderSchema.index({ customerId: 1, createdAt: -1 });
 orderSchema.index({ deliveryPartnerId: 1, orderStatus: 1, createdAt: -1 });
+orderSchema.index(
+  { customerId: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
+);
 
 export const Order = mongoose.model('Order', orderSchema);

@@ -18,7 +18,7 @@ export function RestaurantsPage() {
   const [sort, setSort] = useState(searchParams.get('sort') || 'rating');
   const [page, setPage] = useState(1);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['restaurants', { q, cuisine, pureVeg, minRating, maxPrice, maxDeliveryTime, sort, page }],
     queryFn: async () => {
       const params = new URLSearchParams();
@@ -178,6 +178,14 @@ export function RestaurantsPage() {
           {[1, 2, 3, 4, 5, 6].map((i) => (
             <div key={i} className="h-72 animate-pulse rounded-2xl bg-stone-200" />
           ))}
+        </div>
+      ) : isError ? (
+        <div className="card-surface mt-8 p-12 text-center">
+          <h3 className="font-display text-lg font-bold text-charcoal">Unable to load restaurants</h3>
+          <p className="mt-1 text-sm text-stone-500">Please check your connection and try again.</p>
+          <button type="button" onClick={() => refetch()} className="btn-primary mt-5">
+            Retry
+          </button>
         </div>
       ) : restaurants.length === 0 ? (
         <div className="card-surface mt-8 p-12 text-center">

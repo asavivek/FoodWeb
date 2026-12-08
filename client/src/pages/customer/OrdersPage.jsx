@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
@@ -9,14 +10,18 @@ import { useCartStore } from '../../store/cartStore';
 export function OrdersPage() {
   const navigate = useNavigate();
   const fetchCart = useCartStore((s) => s.fetchCart);
+  const [page, setPage] = useState(1);
 
-  const { data: orders = [], isLoading } = useQuery({
-    queryKey: ['my-orders'],
+  const { data, isLoading, isError, refetch } = useQuery({
+    queryKey: ['my-orders', page],
     queryFn: async () => {
-      const res = await api.get('/orders');
-      return res.data.data.orders;
+      const res = await api.get(`/orders?page=${page}&limit=10`);
+      return res.data;
     },
   });
+
+  const orders = data?.data?.orders || [];
+  const meta = data?.meta || { page: 1, totalPages: 1 };
 
   const reorderMutation = useMutation({
     mutationFn: (id) => api.post(`/orders/${id}/reorder`),
@@ -29,6 +34,16 @@ export function OrdersPage() {
   });
 
   if (isLoading) return <div className="h-48 animate-pulse rounded-2xl bg-stone-200" />;
+  if (isError) {
+    return (
+      <div className="card-surface p-8 text-center">
+        <p className="font-semibold text-charcoal">Unable to load your orders.</p>
+        <button type="button" onClick={() => refetch()} className="btn-primary mt-4">
+          Retry
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -82,6 +97,30 @@ export function OrdersPage() {
             </div>
           </div>
         ))
+      )}
+
+      {meta.totalPages > 1 && (
+        <div className="flex items-center justify-center gap-3 pt-2">
+          <button
+            type="button"
+            disabled={page <= 1}
+            onClick={() => setPage((p) => p - 1)}
+            className="btn-secondary px-4 py-1.5 text-xs"
+          >
+            Previous
+          </button>
+          <span className="text-xs font-semibold text-stone-600">
+            Page {meta.page} of {meta.totalPages}
+          </span>
+          <button
+            type="button"
+            disabled={page >= meta.totalPages}
+            onClick={() => setPage((p) => p + 1)}
+            className="btn-secondary px-4 py-1.5 text-xs"
+          >
+            Next
+          </button>
+        </div>
       )}
     </div>
   );

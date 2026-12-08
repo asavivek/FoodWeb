@@ -27,7 +27,7 @@ export function OrderDetailPage() {
   const [rating, setRating] = useState(5);
   const [comment, setComment] = useState('');
 
-  const { data: order, isLoading } = useQuery({
+  const { data: order, isLoading, isError, refetch } = useQuery({
     queryKey: ['order-detail', id],
     queryFn: async () => {
       const res = await api.get(`/orders/${id}`);
@@ -98,6 +98,16 @@ export function OrderDetailPage() {
   });
 
   if (isLoading) return <div className="h-72 animate-pulse rounded-2xl bg-stone-200" />;
+  if (isError) {
+    return (
+      <div className="card-surface p-8 text-center">
+        <p className="font-semibold text-charcoal">Could not load order details.</p>
+        <button type="button" onClick={() => refetch()} className="btn-primary mt-4">
+          Retry
+        </button>
+      </div>
+    );
+  }
   if (!order) return <div className="card-surface p-8 text-center">Order not found.</div>;
 
   const currentStepIndex = LIFECYCLE_STEPS.findIndex((s) => s.key === order.orderStatus);
@@ -136,7 +146,7 @@ export function OrderDetailPage() {
 
         {/* Live Stepper */}
         {!isTerminalNegative ? (
-          <div className="mt-6 grid grid-cols-7 gap-2">
+          <div className="mt-6 grid grid-cols-4 gap-x-2 gap-y-4 sm:grid-cols-7">
             {LIFECYCLE_STEPS.map((step, idx) => {
               const reached = idx <= currentStepIndex;
               return (
@@ -166,9 +176,20 @@ export function OrderDetailPage() {
             <XCircle className="h-5 w-5 shrink-0" />
             <span>
               {order.cancellationReason || order.rejectionReason || 'This order was closed.'}
+              {order.paymentStatus === 'REFUND_PENDING' && ' • Refund is being processed.'}
+              {order.paymentStatus === 'REFUNDED' && ' • Refund completed.'}
             </span>
           </div>
         )}
+
+        {!isTerminalNegative &&
+          order.paymentMethod === 'RAZORPAY' &&
+          order.paymentStatus !== 'PAID' && (
+            <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-800">
+              Online payment status: <span className="font-bold">{order.paymentStatus}</span>. Once
+              Razorpay payment verification completes, your receipt updates automatically.
+            </div>
+          )}
       </div>
 
       {/* Live Delivery Map */}

@@ -11,6 +11,10 @@ import { asyncHandler } from '../utils/asyncHandler.js';
 import { APPROVAL_STATUS, ORDER_STATUS, ROLES } from '../utils/constants.js';
 import { deleteImage } from '../services/cloudinaryService.js';
 
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function slugify(text) {
   return text
     .toLowerCase()
@@ -97,23 +101,29 @@ export const listRestaurants = asyncHandler(async (req, res) => {
 
   const filter = { approvalStatus: APPROVAL_STATUS.APPROVED };
 
-  if (city) {
-    filter['address.city'] = new RegExp(city.trim(), 'i');
+  if (city && city.trim()) {
+    filter['address.city'] = new RegExp(escapeRegex(city.trim()), 'i');
   }
-  if (cuisine) {
-    const cuisines = cuisine.split(',').map((c) => new RegExp(c.trim(), 'i'));
-    filter.cuisineTypes = { $in: cuisines };
+  if (cuisine && cuisine.trim()) {
+    const cuisines = cuisine
+      .split(',')
+      .map((c) => c.trim())
+      .filter(Boolean)
+      .map((c) => new RegExp(escapeRegex(c), 'i'));
+    if (cuisines.length > 0) {
+      filter.cuisineTypes = { $in: cuisines };
+    }
   }
-  if (pureVeg === 'true' || foodType === 'VEG') {
-    if (pureVeg === 'true') filter.isPureVeg = true;
+  if (pureVeg === 'true') {
+    filter.isPureVeg = true;
   }
-  if (minRating) {
+  if (minRating && Number.isFinite(Number(minRating))) {
     filter.averageRating = { $gte: Number(minRating) };
   }
-  if (maxPrice) {
+  if (maxPrice && Number.isFinite(Number(maxPrice))) {
     filter.priceForTwo = { $lte: Number(maxPrice) };
   }
-  if (maxDeliveryTime) {
+  if (maxDeliveryTime && Number.isFinite(Number(maxDeliveryTime))) {
     filter.estimatedDeliveryTime = { $lte: Number(maxDeliveryTime) };
   }
 
@@ -121,7 +131,7 @@ export const listRestaurants = asyncHandler(async (req, res) => {
   if (q.trim() || (foodType && ['VEG', 'NON_VEG', 'VEGAN', 'EGG'].includes(foodType))) {
     const matchingMenuQuery = {};
     if (q.trim()) {
-      matchingMenuQuery.name = new RegExp(q.trim(), 'i');
+      matchingMenuQuery.name = new RegExp(escapeRegex(q.trim()), 'i');
     }
     if (foodType && ['VEG', 'NON_VEG', 'VEGAN', 'EGG'].includes(foodType)) {
       matchingMenuQuery.foodType = foodType;
@@ -130,7 +140,7 @@ export const listRestaurants = asyncHandler(async (req, res) => {
     const menuRestaurantIds = await MenuItem.distinct('restaurantId', matchingMenuQuery);
 
     if (q.trim()) {
-      const regex = new RegExp(q.trim(), 'i');
+      const regex = new RegExp(escapeRegex(q.trim()), 'i');
       filter.$or = [
         { restaurantName: regex },
         { description: regex },
@@ -201,7 +211,7 @@ export const searchCatalog = asyncHandler(async (req, res) => {
     });
   }
 
-  const regex = new RegExp(q, 'i');
+  const regex = new RegExp(escapeRegex(q), 'i');
   const restaurants = await Restaurant.find({
     approvalStatus: APPROVAL_STATUS.APPROVED,
     $or: [{ restaurantName: regex }, { cuisineTypes: regex }, { description: regex }],

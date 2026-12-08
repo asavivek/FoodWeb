@@ -15,7 +15,7 @@ export function SearchPage() {
   const [selectedDish, setSelectedDish] = useState(null);
   const addItem = useCartStore((s) => s.addItem);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['search-catalog', submittedQ],
     queryFn: async () => {
       if (!submittedQ.trim()) return { restaurants: [], menuItems: [] };
@@ -57,6 +57,13 @@ export function SearchPage() {
             <div key={i} className="h-48 animate-pulse rounded-2xl bg-stone-200" />
           ))}
         </div>
+      ) : isError ? (
+        <div className="card-surface mt-10 p-10 text-center">
+          <p className="font-semibold text-charcoal">Search failed. Please try again.</p>
+          <button type="button" onClick={() => refetch()} className="btn-primary mt-4">
+            Retry
+          </button>
+        </div>
       ) : (
         <div className="mt-10 space-y-10">
           {restaurants.length > 0 && (
@@ -94,6 +101,7 @@ export function SearchPage() {
                     </div>
                     <button
                       type="button"
+                      disabled={!item.availability || item.restaurantId?.isOpen === false}
                       onClick={() => {
                         if (item.customizations?.length || item.addOns?.length) {
                           setSelectedDish(item);
@@ -103,8 +111,16 @@ export function SearchPage() {
                       }}
                       className="btn-primary shrink-0 px-3 py-2 text-xs"
                     >
-                      <Plus className="h-3.5 w-3.5" />
-                      Add
+                      {!item.availability ? (
+                        'Sold Out'
+                      ) : item.restaurantId?.isOpen === false ? (
+                        'Closed'
+                      ) : (
+                        <>
+                          <Plus className="h-3.5 w-3.5" />
+                          Add
+                        </>
+                      )}
                     </button>
                   </div>
                 ))}

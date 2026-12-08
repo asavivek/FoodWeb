@@ -1,29 +1,41 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
-import { Minus, Plus, Trash2, ShoppingBag, Tag, ArrowRight, X } from 'lucide-react';
+import { Minus, Plus, Trash2, ShoppingBag, Tag, ArrowRight, X, AlertTriangle } from 'lucide-react';
 import { useCartStore } from '../../store/cartStore';
 import { useAuthStore } from '../../store/authStore';
-import { getApiErrorMessage } from '../../services/api';
+import { api, getApiErrorMessage } from '../../services/api';
 
 export function CartPage() {
-  const { cart, updateQuantity, removeItem, clearCart, applyCoupon, removeCoupon } = useCartStore();
+  const { cart, isLoading, updateQuantity, removeItem, clearCart, applyCoupon, removeCoupon } =
+    useCartStore();
   const { isAuthenticated } = useAuthStore();
   const [couponInput, setCouponInput] = useState('');
   const [applying, setApplying] = useState(false);
   const navigate = useNavigate();
 
-  const handleApplyCoupon = async (e) => {
-    e.preventDefault();
+  const { data: activeCoupons = [] } = useQuery({
+    queryKey: ['active-coupons-cart'],
+    queryFn: async () => {
+      const res = await api.get('/coupons/active');
+      return res.data?.data?.coupons || [];
+    },
+    enabled: Boolean(cart?.items?.length),
+  });
+
+  const handleApplyCoupon = async (e, overrideCode = null) => {
+    if (e) e.preventDefault();
     if (!isAuthenticated) {
       toast.error('Please sign in to apply promo coupons.');
       navigate('/login');
       return;
     }
-    if (!couponInput.trim()) return;
+    const targetCode = (overrideCode || couponInput).trim().toUpperCase();
+    if (!targetCode) return;
     setApplying(true);
     try {
-      await applyCoupon(couponInput.trim());
+      await applyCoupon(targetCode);
       setCouponInput('');
     } catch (err) {
       toast.error(getApiErrorMessage(err, 'Invalid coupon'));
@@ -31,6 +43,14 @@ export function CartPage() {
       setApplying(false);
     }
   };
+
+  if (isLoading && (!cart?.items || cart.items.length === 0)) {
+    return (
+      <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-8">
+        <div className="h-64 animate-pulse rounded-2xl bg-stone-200" />
+      </div>
+    );
+  }
 
   if (!cart?.items || cart.items.length === 0) {
     return (
@@ -48,6 +68,10 @@ export function CartPage() {
       </div>
     );
   }
+
+  const hasUnavailableItems = cart.items.some((item) => item.availability === false);
+  const minOrder = cart.restaurant?.minimumOrder || 0;
+  const belowMinOrder = minOrder > 0 && (cart.subtotal || 0) < minOrder;
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-8">
@@ -72,18 +96,46 @@ export function CartPage() {
         </button>
       </div>
 
+      {hasUnavailableItems && (
+        <div className="mt-4 flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-danger">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>One or more items in your cart are currently out of stock. Remove them to proceed.</span>
+        </div>
+      )}
+
+      {belowMinOrder && (
+        <div className="mt-4 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>
+            Add ₹{(minOrder - (cart.subtotal || 0)).toFixed(2)} more to reach {cart.restaurant?.restaurantName}&apos;s ₹{minOrder} minimum order.
+          </span>
+        </div>
+      )}
+
       <div className="mt-8 grid gap-8 lg:grid-cols-12">
         <div className="space-y-4 lg:col-span-7">
           {cart.items.map((item) => (
-            <div key={item._id} className="card-surface flex items-start justify-between gap-4 p-4">
+            <div
+              key={item._id}
+              className={`card-surface flex flex-col justify-between gap-4 p-4 sm:flex-row sm:items-start ${
+                item.availability === false ? 'border-red-200 bg-red-50/40' : ''
+              }`}
+            >
               <div className="flex gap-3.5">
                 <img
                   src={item.image || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=200&q=80'}
                   alt={item.name}
-                  className="h-16 w-16 rounded-xl object-cover"
+                  className="h-16 w-16 shrink-0 rounded-xl object-cover"
                 />
                 <div>
-                  <h3 className="font-display text-base font-bold text-charcoal">{item.name}</h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="font-display text-base font-bold text-charcoal">{item.name}</h3>
+                    {item.availability === false && (
+                      <span className="rounded bg-red-100 px-2 py-0.5 text-[10px] font-bold uppercase text-danger">
+                        Sold Out
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs font-semibold text-stone-500">₹{item.unitPrice} each</p>
                   {item.selectedCustomizations?.length > 0 && (
                     <p className="mt-1 text-xs text-stone-500">
@@ -103,26 +155,27 @@ export function CartPage() {
                 </div>
               </div>
 
-              <div className="flex flex-col items-end gap-2">
-                <div className="flex items-center gap-2 rounded-xl border border-stone-200 bg-canvas px-1.5 py-1">
-                  <button
-                    type="button"
-                    onClick={() => updateQuantity(item._id, item.quantity - 1)}
-                    className="rounded-lg p-1 hover:bg-white"
-                    aria-label="Decrease quantity"
-                  >
-                    <Minus className="h-3.5 w-3.5" />
-                  </button>
-                  <span className="w-5 text-center text-xs font-bold">{item.quantity}</span>
-                  <button
-                    type="button"
-                    onClick={() => updateQuantity(item._id, item.quantity + 1)}
-                    className="rounded-lg p-1 hover:bg-white"
-                    aria-label="Increase quantity"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                <div className="flex flex-row items-center justify-between gap-2 sm:flex-col sm:items-end">
+                  <div className="flex items-center gap-2 rounded-xl border border-stone-200 bg-canvas px-1.5 py-1">
+                    <button
+                      type="button"
+                      onClick={() => updateQuantity(item._id, item.quantity - 1)}
+                      className="rounded-lg p-1 hover:bg-white"
+                      aria-label="Decrease quantity"
+                    >
+                      <Minus className="h-3.5 w-3.5" />
+                    </button>
+                    <span className="w-5 text-center text-xs font-bold">{item.quantity}</span>
+                    <button
+                      type="button"
+                      disabled={item.availability === false || item.quantity >= 50}
+                      onClick={() => updateQuantity(item._id, item.quantity + 1)}
+                      className="rounded-lg p-1 hover:bg-white disabled:opacity-40"
+                      aria-label="Increase quantity"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 <div className="flex items-center gap-3">
                   <span className="text-sm font-bold text-charcoal">
                     ₹{(item.lineTotal ?? item.unitPrice * item.quantity).toFixed(2)}
@@ -148,6 +201,9 @@ export function CartPage() {
               <Tag className="h-4 w-4 text-primary" />
               Promo Code
             </h3>
+            {cart.couponError && !cart.appliedCoupon && (
+              <p className="mt-2 text-xs font-medium text-danger">{cart.couponError}</p>
+            )}
             {cart.appliedCoupon ? (
               <div className="mt-3 flex items-center justify-between rounded-xl border border-success/30 bg-green-50 px-3.5 py-2.5 text-sm">
                 <span className="font-bold text-success">
@@ -162,18 +218,36 @@ export function CartPage() {
                 </button>
               </div>
             ) : (
-              <form onSubmit={handleApplyCoupon} className="mt-3 flex gap-2">
-                <input
-                  type="text"
-                  value={couponInput}
-                  onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
-                  placeholder="Enter code (e.g. WELCOME50)"
-                  className="input-field uppercase"
-                />
-                <button type="submit" disabled={applying} className="btn-secondary shrink-0">
-                  {applying ? '...' : 'Apply'}
-                </button>
-              </form>
+              <>
+                <form onSubmit={handleApplyCoupon} className="mt-3 flex gap-2">
+                  <input
+                    type="text"
+                    value={couponInput}
+                    onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                    placeholder="Enter code (e.g. WELCOME50)"
+                    className="input-field uppercase"
+                  />
+                  <button type="submit" disabled={applying} className="btn-secondary shrink-0">
+                    {applying ? '...' : 'Apply'}
+                  </button>
+                </form>
+                {activeCoupons.length > 0 && (
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {activeCoupons.slice(0, 4).map((c) => (
+                      <button
+                        key={c._id}
+                        type="button"
+                        disabled={applying}
+                        onClick={() => handleApplyCoupon(null, c.code)}
+                        className="rounded-lg border border-primary/25 bg-cream px-2.5 py-1 text-[11px] font-bold text-primary hover:bg-primary/10"
+                        title={c.description}
+                      >
+                        {c.code}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </div>
 
@@ -211,8 +285,9 @@ export function CartPage() {
 
             <button
               type="button"
+              disabled={hasUnavailableItems || belowMinOrder}
               onClick={() => navigate(isAuthenticated ? '/checkout' : '/login')}
-              className="btn-primary mt-6 w-full py-3"
+              className="btn-primary mt-6 w-full py-3 disabled:cursor-not-allowed disabled:opacity-55"
             >
               {isAuthenticated ? 'Proceed to Checkout' : 'Sign In to Checkout'}
               <ArrowRight className="h-4 w-4" />

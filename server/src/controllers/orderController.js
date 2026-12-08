@@ -19,16 +19,18 @@ import {
   ROLES,
   SOCKET_EVENTS,
 } from '../utils/constants.js';
-import { calculateCartTotals } from '../services/pricingService.js';
+import { calculateCartTotals, resolveMenuItemSelections } from '../services/pricingService.js';
 import { createNotification } from '../services/notificationService.js';
 import { emitToOrder } from '../sockets/index.js';
 import { recordActivity } from '../services/activityLogService.js';
 import { runWithOptionalTransaction } from '../config/db.js';
+import { isRazorpayConfigured } from '../services/razorpayService.js';
 
 export const createOrderSchema = z.object({
   addressId: z.string().min(1, 'Delivery address is required'),
   paymentMethod: z.enum([PAYMENT_METHOD.COD, PAYMENT_METHOD.RAZORPAY]),
   specialInstructions: z.string().trim().max(400).optional().default(''),
+  idempotencyKey: z.string().trim().min(8).max(120).optional(),
 });
 
 export const cancelOrderSchema = z.object({
@@ -42,7 +44,28 @@ function generateOrderNumber() {
 }
 
 export const createOrder = asyncHandler(async (req, res) => {
-  const { addressId, paymentMethod, specialInstructions } = req.body;
+  const { addressId, paymentMethod, specialInstructions, idempotencyKey } = req.body;
+
+  if (idempotencyKey) {
+    const existingOrder = await Order.findOne({
+      customerId: req.user._id,
+      idempotencyKey,
+    });
+    if (existingOrder) {
+      return sendSuccess(res, {
+        statusCode: 200,
+        message: 'Order already placed.',
+        data: { order: existingOrder, idempotentReplay: true },
+      });
+    }
+  }
+
+  if (paymentMethod === PAYMENT_METHOD.RAZORPAY && !isRazorpayConfigured()) {
+    throw new ApiError(
+      503,
+      'Online payment is currently unavailable because Razorpay is not configured.'
+    );
+  }
 
   const [cart, address] = await Promise.all([
     Cart.findOne({ userId: req.user._id }),
@@ -80,127 +103,228 @@ export const createOrder = asyncHandler(async (req, res) => {
     );
   }
 
-  const order = await runWithOptionalTransaction(async (session) => {
-    const sessionOpts = session ? { session } : {};
-    const [createdOrder] = await Order.create(
-      [
-        {
-          orderNumber: generateOrderNumber(),
-          customerId: req.user._id,
-          restaurantId: restaurant._id,
-          items: totals.items.map((item) => ({
-            menuItemId: item.menuItemId,
-            name: item.name,
-            image: item.image,
-            foodType: item.foodType,
-            basePrice: item.basePrice,
-            quantity: item.quantity,
-            selectedCustomizations: item.selectedCustomizations,
-            selectedAddOns: item.selectedAddOns,
-            specialInstructions: item.specialInstructions,
-            unitPrice: item.unitPrice,
-            lineTotal: item.lineTotal,
-          })),
-          deliveryAddress: {
-            label: address.label,
-            recipientName: address.recipientName,
-            phone: address.phone,
-            addressLine: address.addressLine,
-            landmark: address.landmark,
-            city: address.city,
-            state: address.state,
-            postalCode: address.postalCode,
-            coordinates: address.coordinates,
-          },
-          subtotal: totals.subtotal,
-          tax: totals.tax,
-          deliveryFee: totals.deliveryFee,
-          platformFee: totals.platformFee,
-          discount: totals.discount,
-          couponCode: totals.appliedCoupon || '',
-          total: totals.total,
-          paymentMethod,
-          paymentStatus: PAYMENT_STATUS.PENDING,
-          orderStatus: ORDER_STATUS.ORDER_PLACED,
-          specialInstructions,
-          estimatedDeliveryTime: restaurant.estimatedDeliveryTime || 35,
-          statusHistory: [
+  let order;
+  try {
+    order = await runWithOptionalTransaction(async (session) => {
+      const sessionOpts = session ? { session } : {};
+
+      // Atomically claim and clear non-empty cart inside transaction to block concurrent duplicate checkout
+      const claimedCart = await Cart.findOneAndUpdate(
+        { _id: cart._id, 'items.0': { $exists: true } },
+        { $set: { items: [], restaurantId: null, couponCode: '' } },
+        { new: false, ...sessionOpts }
+      );
+      if (!claimedCart) {
+        if (idempotencyKey) {
+          for (let i = 0; i < 6; i++) {
+            const existingOrder = await Order.findOne({
+              customerId: req.user._id,
+              idempotencyKey,
+            });
+            if (existingOrder) {
+              return { order: existingOrder, idempotentReplay: true };
+            }
+            await new Promise((r) => setTimeout(r, 40));
+          }
+        }
+        throw new ApiError(409, 'This cart has already been checked out.');
+      }
+
+      let couponReservedForRollback = null;
+      try {
+        // Reserve coupon usage atomically BEFORE creating order/payment records
+        if (totals.appliedCoupon) {
+          const updatedExistingCoupon = await Coupon.findOneAndUpdate(
             {
-              status: ORDER_STATUS.ORDER_PLACED,
-              updatedBy: req.user._id,
-              note: `Order placed via ${paymentMethod}`,
+              code: totals.appliedCoupon,
+              isActive: true,
+              $expr: { $lt: ['$usedCount', '$usageLimit'] },
+              usedBy: {
+                $elemMatch: {
+                  userId: req.user._id,
+                },
+              },
+            },
+            {
+              $inc: { usedCount: 1, 'usedBy.$.count': 1 },
+            },
+            { new: true, ...sessionOpts }
+          );
+
+          if (updatedExistingCoupon) {
+            couponReservedForRollback = { mode: 'existing', code: totals.appliedCoupon };
+            const entry = updatedExistingCoupon.usedBy.find(
+              (u) => u.userId.toString() === req.user._id.toString()
+            );
+            if (entry && entry.count > updatedExistingCoupon.perUserLimit) {
+              throw new ApiError(
+                409,
+                'You have reached the usage limit for this coupon.'
+              );
+            }
+          } else {
+            const addedNewUsage = await Coupon.findOneAndUpdate(
+              {
+                code: totals.appliedCoupon,
+                isActive: true,
+                $expr: { $lt: ['$usedCount', '$usageLimit'] },
+                'usedBy.userId': { $ne: req.user._id },
+              },
+              {
+                $inc: { usedCount: 1 },
+                $push: { usedBy: { userId: req.user._id, count: 1 } },
+              },
+              { new: true, ...sessionOpts }
+            );
+
+            if (!addedNewUsage) {
+              throw new ApiError(
+                409,
+                'This coupon reached its usage limit while your order was being placed.'
+              );
+            }
+            couponReservedForRollback = { mode: 'new', code: totals.appliedCoupon };
+          }
+        }
+
+        const [createdOrder] = await Order.create(
+          [
+            {
+              orderNumber: generateOrderNumber(),
+              customerId: req.user._id,
+              restaurantId: restaurant._id,
+              ...(idempotencyKey ? { idempotencyKey } : {}),
+              items: totals.items.map((item) => ({
+                menuItemId: item.menuItemId,
+                name: item.name,
+                image: item.image,
+                foodType: item.foodType,
+                basePrice: item.basePrice,
+                quantity: item.quantity,
+                selectedCustomizations: item.selectedCustomizations,
+                selectedAddOns: item.selectedAddOns,
+                specialInstructions: item.specialInstructions,
+                unitPrice: item.unitPrice,
+                lineTotal: item.lineTotal,
+              })),
+              deliveryAddress: {
+                label: address.label,
+                recipientName: address.recipientName,
+                phone: address.phone,
+                addressLine: address.addressLine,
+                landmark: address.landmark,
+                city: address.city,
+                state: address.state,
+                postalCode: address.postalCode,
+                coordinates: address.coordinates,
+              },
+              subtotal: totals.subtotal,
+              tax: totals.tax,
+              deliveryFee: totals.deliveryFee,
+              platformFee: totals.platformFee,
+              discount: totals.discount,
+              couponCode: totals.appliedCoupon || '',
+              total: totals.total,
+              paymentMethod,
+              paymentStatus: PAYMENT_STATUS.PENDING,
+              orderStatus: ORDER_STATUS.ORDER_PLACED,
+              specialInstructions,
+              estimatedDeliveryTime: restaurant.estimatedDeliveryTime || 35,
+              statusHistory: [
+                {
+                  status: ORDER_STATUS.ORDER_PLACED,
+                  updatedBy: req.user._id,
+                  note: `Order placed via ${paymentMethod}`,
+                },
+              ],
             },
           ],
-        },
-      ],
-      sessionOpts
-    );
-
-    if (paymentMethod === PAYMENT_METHOD.COD) {
-      await Payment.create(
-        [
-          {
-            orderId: createdOrder._id,
-            customerId: req.user._id,
-            provider: 'COD',
-            amount: createdOrder.total,
-            currency: 'INR',
-            paymentMethod: 'COD',
-            paymentStatus: 'CREATED',
-          },
-        ],
-        sessionOpts
-      );
-    }
-
-    // Track coupon usage atomically
-    if (totals.appliedCoupon) {
-      const updatedExistingCoupon = await Coupon.findOneAndUpdate(
-        {
-          code: totals.appliedCoupon,
-          'usedBy.userId': req.user._id,
-        },
-        {
-          $inc: { usedCount: 1, 'usedBy.$.count': 1 },
-        },
-        sessionOpts
-      );
-
-      if (!updatedExistingCoupon) {
-        await Coupon.findOneAndUpdate(
-          {
-            code: totals.appliedCoupon,
-            'usedBy.userId': { $ne: req.user._id },
-          },
-          {
-            $inc: { usedCount: 1 },
-            $push: { usedBy: { userId: req.user._id, count: 1 } },
-          },
           sessionOpts
         );
+
+        if (paymentMethod === PAYMENT_METHOD.COD) {
+          await Payment.create(
+            [
+              {
+                orderId: createdOrder._id,
+                customerId: req.user._id,
+                provider: 'COD',
+                amount: createdOrder.total,
+                currency: 'INR',
+                paymentMethod: 'COD',
+                paymentStatus: 'CREATED',
+              },
+            ],
+            sessionOpts
+          );
+        }
+
+        // Increment dish order counts
+        await Promise.all(
+          totals.items.map((item) =>
+            MenuItem.findByIdAndUpdate(
+              item.menuItemId,
+              { $inc: { orderCount: item.quantity } },
+              sessionOpts
+            )
+          )
+        );
+
+        return createdOrder;
+      } catch (innerErr) {
+        // When running outside a replica set (local standalone tests), restore claimed cart & coupon cleanly on failure
+        if (!session && couponReservedForRollback) {
+          if (couponReservedForRollback.mode === 'existing') {
+            await Coupon.updateOne(
+              { code: couponReservedForRollback.code, 'usedBy.userId': req.user._id },
+              { $inc: { usedCount: -1, 'usedBy.$.count': -1 } }
+            ).catch(() => {});
+          } else {
+            await Coupon.updateOne(
+              { code: couponReservedForRollback.code },
+              { $inc: { usedCount: -1 }, $pull: { usedBy: { userId: req.user._id } } }
+            ).catch(() => {});
+          }
+        }
+        if (!session && claimedCart) {
+          await Cart.updateOne(
+            { _id: cart._id },
+            {
+              $set: {
+                items: claimedCart.items,
+                restaurantId: claimedCart.restaurantId,
+                couponCode: claimedCart.couponCode,
+              },
+            }
+          ).catch(() => {});
+        }
+        throw innerErr;
+      }
+    });
+  } catch (err) {
+    if (err?.code === 11000 && idempotencyKey) {
+      const existingOrder = await Order.findOne({
+        customerId: req.user._id,
+        idempotencyKey,
+      });
+      if (existingOrder) {
+        return sendSuccess(res, {
+          statusCode: 200,
+          message: 'Order already placed.',
+          data: { order: existingOrder, idempotentReplay: true },
+        });
       }
     }
+    throw err;
+  }
 
-    // Increment dish order counts
-    await Promise.all(
-      totals.items.map((item) =>
-        MenuItem.findByIdAndUpdate(
-          item.menuItemId,
-          { $inc: { orderCount: item.quantity } },
-          sessionOpts
-        )
-      )
-    );
-
-    // Clear cart
-    await Cart.findOneAndUpdate(
-      { _id: cart._id },
-      { $set: { items: [], restaurantId: null, couponCode: '' } },
-      sessionOpts
-    );
-
-    return createdOrder;
-  });
+  if (order?.idempotentReplay && order?.order) {
+    return sendSuccess(res, {
+      statusCode: 200,
+      message: 'Order already placed.',
+      data: { order: order.order, idempotentReplay: true },
+    });
+  }
 
   // Notifications & Real-Time Broadcast
   await Promise.all([
@@ -417,6 +541,9 @@ export const reorderPastOrder = asyncHandler(async (req, res) => {
   if (!restaurant || restaurant.approvalStatus !== APPROVAL_STATUS.APPROVED) {
     throw new ApiError(400, 'This restaurant is currently unavailable.');
   }
+  if (!restaurant.isOpen || !restaurant.isDeliveryAvailable) {
+    throw new ApiError(400, `${restaurant.restaurantName} is currently closed or not delivering.`);
+  }
 
   const cart =
     (await Cart.findOne({ userId: req.user._id })) ||
@@ -428,20 +555,33 @@ export const reorderPastOrder = asyncHandler(async (req, res) => {
 
   for (const snap of order.items) {
     const dbItem = await MenuItem.findById(snap.menuItemId);
-    if (dbItem && dbItem.availability) {
-      cart.items.push({
-        menuItemId: dbItem._id,
-        name: dbItem.name,
-        image: dbItem.image?.url || '',
-        basePrice: dbItem.price,
-        quantity: snap.quantity,
-        selectedCustomizations: snap.selectedCustomizations || [],
-        selectedAddOns: snap.selectedAddOns || [],
-        specialInstructions: snap.specialInstructions || '',
-        unitPrice: snap.unitPrice,
-        lineTotal: snap.unitPrice * snap.quantity,
-      });
+    if (!dbItem || !dbItem.availability) continue;
+
+    let resolved;
+    try {
+      resolved = resolveMenuItemSelections(
+        dbItem,
+        snap.selectedCustomizations || [],
+        snap.selectedAddOns || []
+      );
+    } catch {
+      // Skip items whose required customization options were removed from the menu
+      continue;
     }
+
+    const qty = Math.min(50, Math.max(1, snap.quantity || 1));
+    cart.items.push({
+      menuItemId: dbItem._id,
+      name: dbItem.name,
+      image: dbItem.image?.url || '',
+      basePrice: dbItem.price,
+      quantity: qty,
+      selectedCustomizations: resolved.resolvedCustomizations,
+      selectedAddOns: resolved.resolvedAddOns,
+      specialInstructions: snap.specialInstructions || '',
+      unitPrice: resolved.unitPrice,
+      lineTotal: Math.round(resolved.unitPrice * qty * 100) / 100,
+    });
   }
 
   if (cart.items.length === 0) {

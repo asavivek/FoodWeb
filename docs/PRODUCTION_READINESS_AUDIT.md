@@ -279,5 +279,72 @@
 - **Frontend Production Build (`npm --workspace=client run build`):** Succeeded (`dist/assets/index-D3lauj8v.js` built).
 - **Dependency Audit (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
 
+### Phase 4 Production Deployment & Live Verification (2026-12-07)
+- **GitHub Commit Pushed:** `f861197` (`main` on `https://github.com/asavivek/FoodWeb`)
+- **Live Verification Results (Executed Post-Deploy):**
+  - `GET https://foodweb-eight-chi.vercel.app/` & `/restaurants` → `200 OK`
+  - `GET https://foodweb-api-xf1o.onrender.com/api/v1/health` → `200 OK`, `data.status: "OK"`, `data.database: "CONNECTED"`, `data.dbState.readyState: 1`, `reconnectCount: 0`, `lastConnectedAt: "2026-12-07T17:11:03.613Z"`, `environment: "production"`
+  - `GET https://foodweb-api-xf1o.onrender.com/api/v1/restaurants` → `200 OK` (`3` restaurants)
+  - `GET https://foodweb-api-xf1o.onrender.com/api/v1/orders/my` (unauthenticated) → `401`
+  - **Live MongoDB Atlas Indexes Verified After `ensureSafeIndexes()` Startup Upgrade:**
+    - `restaurants.ownerId_1`: `unique: true`
+    - `deliveryassignments.orderId_1`: `unique: true`
+    - `refunds.orderId_1`: `unique: true`
+    - `transactions.orderId_1_type_1`: `unique: true`, `partial: true`
+    - Compound indexes active on `orders`, `restaurants`, `deliveryassignments`, `refunds`, and `transactions`
+  - **Graceful Shutdown Note:** Local automated tests verify `SIGTERM`/`SIGINT` drains Socket.IO -> HTTP -> MongoDB cleanly (`exitCodes: [0]`). On Render's rolling deployment, replacing the running container with `f861197` completed cleanly with `reconnectCount: 0`.
+
 ### Remaining Operational Recommendations
 - **External Monitoring & Backup Automation:** Configure uptime alerts on `GET https://foodweb-api-xf1o.onrender.com/api/v1/health` (alert on non-`200` / `503`) and schedule external `mongodump` backups (or upgrade Atlas tier when budget permits).
+
+---
+
+## Phase 5 – Customer Ordering System Audit & Hardening (2026-12-08)
+
+### Audit Findings
+1. **Duplicate Order Submissions:** `POST /api/v1/orders` had no idempotency key support and did not atomically claim/clear non-empty `Cart` documents inside the checkout transaction, allowing double-click or retry races.
+2. **Regex Search Crash Risk:** `listRestaurants` and `searchCatalog` built raw `new RegExp(q, 'i')` from user input, causing HTTP `500` syntax errors on queries containing characters like `C++` or `[`.
+3. **Closed Restaurant & Sold-Out Cart Gaps:** `addCartItem` did not block closed/paused restaurants (`!isOpen || !isDeliveryAvailable`), `updateCartItemQuantity` did not re-check item availability when increasing quantity, and `reorderPastOrder` copied old order `unitPrice` snapshots without recomputing current menu prices/customizations.
+4. **Concurrent Coupon Exhaustion Gap:** Coupon reservation during checkout incremented `usedCount` without atomically enforcing `usedCount < usageLimit` and `perUserLimit` inside the update filter.
+5. **Razorpay Unconfigured Checkout Gap:** `POST /api/v1/orders` with `paymentMethod: 'RAZORPAY'` created orphan unpaid orders even when Razorpay keys were absent, and `createPaymentOrder` created duplicate `CREATED` payment records on retries.
+6. **Frontend Validation, Error & Mobile Gaps:**
+   - Guest cart totals hardcoded ₹35 delivery fees instead of restaurant `deliverySettings`, and login cart sync could throw on unavailable guest items or leave `localStorage` dirty.
+   - `CartPage.jsx` lacked out-of-stock item badges, `minimumOrder` checks, `couponError` banners, active coupon suggestions, and loading states.
+   - `CheckoutPage.jsx` lacked client-side `idempotencyKey` retries, minimum-order/sold-out checkout guards, and address fetch retry handling.
+   - `RestaurantsPage.jsx`, `RestaurantDetailPage.jsx`, `SearchPage.jsx`, `OrdersPage.jsx`, and `OrderDetailPage.jsx` lacked clear closed-kitchen banners, fetch error retry states, order history pagination, refund/payment status notices, and mobile-friendly 4-column wrapping on the 7-step order tracker.
+
+### Fixes & Improvements Implemented
+- **Backend:**
+  - [Order.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Order.js): Added `idempotencyKey` field and partial unique index `{ customerId: 1, idempotencyKey: 1 }` (`idempotencyKey` strings only).
+  - [server.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/server.js): Included `Order` in `ensureSafeIndexes()` startup reconciliation.
+  - [orderController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/orderController.js): Added `idempotencyKey` deduplication (pre-check, concurrent retry wait, and `11000` replay), atomic cart claim (`items.0` check) inside `runWithOptionalTransaction()`, atomic `usageLimit`/`perUserLimit` coupon enforcement, `isRazorpayConfigured()` guard on `RAZORPAY` checkout (`503`), and full price/customization recalculation + open-restaurant validation in `reorderPastOrder`.
+  - [cartController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/cartController.js): Enforced `isOpen && isDeliveryAvailable` in `addCartItem` and `MenuItem.availability` checks in `updateCartItemQuantity`.
+  - [restaurantController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/restaurantController.js): Added `escapeRegex()` for `q`, `city`, and `cuisine` filters plus `Number.isFinite` numeric query guards.
+  - [paymentController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/paymentController.js): Blocked `createPaymentOrder` for cancelled/closed orders and reused existing `CREATED` payment records safely.
+- **Frontend:**
+  - [cartStore.js](file:///d:/Full%20Stack%20Projects/Project%201/client/src/store/cartStore.js): Used restaurant `deliverySettings` for guest cart totals and hardened guest-to-server sync + `localStorage` cleanup.
+  - [RestaurantsPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/public/RestaurantsPage.jsx), [RestaurantDetailPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/public/RestaurantDetailPage.jsx), and [SearchPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/public/SearchPage.jsx): Added closed-kitchen notices, `Sold Out`/`Closed` button states, and transient fetch retry states.
+  - [CartPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/customer/CartPage.jsx): Added loading skeleton, sold-out item badges + checkout block, `minimumOrder` alert, `couponError` display, quick-apply active promo coupons, and responsive mobile item cards.
+  - [CheckoutPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/customer/CheckoutPage.jsx): Added `idempotencyKey` submission protection, minimum-order/sold-out blocking alerts, and address error retry UI.
+  - [OrdersPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/customer/OrdersPage.jsx) and [OrderDetailPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/customer/OrderDetailPage.jsx): Added error retry UI, order pagination controls, responsive mobile stepper (`grid-cols-4 sm:grid-cols-7`), refund status banners, and pending online payment status notice.
+- **Tests:**
+  - [customerOrdering.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/customerOrdering.test.js) and [customerOrdering.test.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/test/customerOrdering.test.jsx).
+
+### Razorpay Audit Status
+- **Implemented:** Backend SDK client (`razorpayService.js`), `GET /api/v1/payments/config-status`, `POST /api/v1/payments/create-order` (reusing pending `CREATED` payments), `POST /api/v1/payments/verify` (timing-safe HMAC-SHA256 signature verification, `providerPaymentId` replay protection, ledger `Transaction` creation), `POST /api/v1/payments/webhook` (raw-body HMAC signature verification), admin refund integration, and frontend Checkout SDK modal loader (`CheckoutPage.jsx` disables Razorpay cleanly while unconfigured).
+- **Missing / Remaining:** Automated payment retry button inside `OrderDetailPage.jsx` (if a Razorpay modal is dismissed after order creation, customer only sees pending status guidance), plus end-to-end verification with live Razorpay test/live merchant sandbox credentials.
+- **Required Credentials (Not Enabled Yet):** `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` in Render server env (and optional `VITE_RAZORPAY_KEY_ID` in Vercel).
+
+### Pre-Deployment Safety Checks (2026-12-08)
+- **Order Idempotency Audit (Read-Only Atlas Check):** `0` existing documents, `0` duplicate `{ customerId, idempotencyKey }` conflicts; `{ customerId: 1, idempotencyKey: 1 }` partial unique index safe to deploy.
+- **Checkout Rollback & Coupon Concurrency:** Verified transaction failure (`Order.create` error or global `usageLimit` exhaustion) restores/preserves the customer `Cart` and rolls back coupon reservations without creating orphan orders or charging duplicate coupon slots.
+- **Payment & Webhook Safety:** Verified invalid/tampered Razorpay verification fails (`400`) without setting `paymentStatus = PAID`, webhook HMAC validates exact raw request bytes (`req.rawBody`), duplicate `/payments/verify` returns `409` without duplicate `Transaction` entries, and unconfigured Razorpay rejects with `503`.
+
+### Verification & Test Results (Post-Final Edit)
+- **Backend Suite (`npm --workspace=server run test`):** `8/8` test files passed, `41/41` tests passed (`customerOrdering.test.js` 5/5, `dbReliability.test.js` 8/8, `security.test.js` 6/6, `auth.test.js` 6/6, `services.test.js` 6/6, `phase2.test.js` 4/4, `phase3.test.js` 3/3, `phase4.test.js` 3/3).
+- **Frontend Suite (`npm --workspace=client run test`):** `3/3` files passed, `11/11` tests passed (`customerOrdering.test.jsx` 3/3, `cartAndUi.test.jsx` 2/2, `authRoutes.test.jsx` 6/6).
+- **Frontend Production Build (`npm --workspace=client run build`):** Succeeded (`dist/assets/index-C8RcuvRl.js` built).
+- **Dependency Audit (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
+
+### Deployment Status
+- **Deployment Required:** Both backend (Render) and frontend (Vercel) require commit & deployment to activate Phase 5 customer ordering hardening in production. No changes pushed yet (awaiting approval).

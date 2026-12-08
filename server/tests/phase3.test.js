@@ -22,6 +22,7 @@ let app;
 
 beforeAll(async () => {
   process.env.NODE_ENV = 'test';
+  env.RAZORPAY_KEY_ID = 'rzp_test_12345';
   env.RAZORPAY_KEY_SECRET = 'test_rzp_secret_12345';
   env.RAZORPAY_WEBHOOK_SECRET = 'test_rzp_webhook_12345';
   mongod = await MongoMemoryServer.create();

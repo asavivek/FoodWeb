@@ -49,6 +49,33 @@ export const createPaymentOrder = asyncHandler(async (req, res) => {
     throw new ApiError(400, 'This order has already been paid.');
   }
 
+  if (
+    [ORDER_STATUS.CANCELLED, ORDER_STATUS.RESTAURANT_REJECTED, ORDER_STATUS.REFUNDED].includes(
+      order.orderStatus
+    )
+  ) {
+    throw new ApiError(400, 'Cannot initiate payment for a cancelled or closed order.');
+  }
+
+  const existingPendingPayment = await Payment.findOne({
+    orderId: order._id,
+    provider: 'RAZORPAY',
+    paymentStatus: 'CREATED',
+  });
+  if (existingPendingPayment?.providerOrderId) {
+    return sendSuccess(res, {
+      statusCode: 200,
+      message: 'Razorpay payment order reused.',
+      data: {
+        razorpayOrderId: existingPendingPayment.providerOrderId,
+        amount: Math.round(existingPendingPayment.amount * 100),
+        currency: existingPendingPayment.currency,
+        keyId: env.RAZORPAY_KEY_ID,
+        paymentId: existingPendingPayment._id,
+      },
+    });
+  }
+
   const rzpOrder = await createRazorpayOrder({
     amountInInr: order.total,
     receipt: order.orderNumber,

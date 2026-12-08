@@ -3,6 +3,7 @@ import { connectDB, disconnectDB, ensureSafeIndexes } from './config/db.js';
 import { env, validateSecurityEnv } from './config/env.js';
 import { createApp } from './app.js';
 import { getIO, initSocketServer } from './sockets/index.js';
+import { Order } from './models/Order.js';
 import { Restaurant } from './models/Restaurant.js';
 import { DeliveryAssignment } from './models/DeliveryAssignment.js';
 import { Refund } from './models/Refund.js';
@@ -54,7 +55,7 @@ export function setupGracefulShutdown(httpServer, { onExit } = {}) {
 async function bootstrap() {
   validateSecurityEnv();
   await connectDB();
-  await ensureSafeIndexes([Restaurant, DeliveryAssignment, Refund, Transaction]);
+  await ensureSafeIndexes([Order, Restaurant, DeliveryAssignment, Refund, Transaction]);
 
   const app = createApp();
   const httpServer = http.createServer(app);
