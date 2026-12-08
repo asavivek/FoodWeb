@@ -9,6 +9,7 @@ import { createApp } from '../src/app.js';
 import { User } from '../src/models/User.js';
 import { PasswordResetToken } from '../src/models/PasswordResetToken.js';
 import { EmailCooldown } from '../src/models/EmailCooldown.js';
+import { EmailOutbox } from '../src/models/EmailOutbox.js';
 import { Notification } from '../src/models/Notification.js';
 import { ActivityLog } from '../src/models/ActivityLog.js';
 import { escapeHtml, sanitizeEmailUrl, stripHeaderControlChars } from '../src/utils/html.js';
@@ -20,6 +21,7 @@ import {
   sendVerificationEmail,
   validateSmtpConfig,
 } from '../src/services/emailService.js';
+import { processOutboxQueue, resetEmailWorkerState } from '../src/services/emailOutboxService.js';
 import { hashCooldownEmail } from '../src/services/cooldownService.js';
 import { createNotification } from '../src/services/notificationService.js';
 import { generateSecureRandomToken, hashToken } from '../src/utils/jwt.js';
@@ -32,7 +34,11 @@ beforeAll(async () => {
   process.env.NODE_ENV = 'test';
   mongod = await MongoMemoryServer.create();
   await connectDB(mongod.getUri());
-  await Promise.all([PasswordResetToken.createIndexes(), EmailCooldown.createIndexes()]);
+  await Promise.all([
+    PasswordResetToken.createIndexes(),
+    EmailCooldown.createIndexes(),
+    EmailOutbox.createIndexes(),
+  ]);
   app = createApp();
 }, 60000);
 
@@ -46,9 +52,11 @@ beforeEach(async () => {
     User.deleteMany({}),
     PasswordResetToken.deleteMany({}),
     EmailCooldown.deleteMany({}),
+    EmailOutbox.deleteMany({}),
     Notification.deleteMany({}),
     ActivityLog.deleteMany({}),
   ]);
+  resetEmailWorkerState();
   resetEmailTransporter();
 });
 
@@ -62,6 +70,7 @@ describe('Phase 11 Stage 1 - Email Security, Escaping, Enumeration Parity, Coold
     EMAIL_PASSWORD: env.EMAIL_PASSWORD,
     EMAIL_FROM: env.EMAIL_FROM,
     EMAIL_COOLDOWN_SECONDS: env.EMAIL_COOLDOWN_SECONDS,
+    EMAIL_OUTBOX_ENCRYPTION_KEY: env.EMAIL_OUTBOX_ENCRYPTION_KEY,
     MONGODB_URI: env.MONGODB_URI,
     JWT_ACCESS_SECRET: env.JWT_ACCESS_SECRET,
     JWT_REFRESH_SECRET: env.JWT_REFRESH_SECRET,
@@ -70,6 +79,7 @@ describe('Phase 11 Stage 1 - Email Security, Escaping, Enumeration Parity, Coold
 
   afterEach(() => {
     Object.assign(env, origEnv);
+    resetEmailWorkerState();
     resetEmailTransporter();
     vi.restoreAllMocks();
   });
@@ -81,6 +91,8 @@ describe('Phase 11 Stage 1 - Email Security, Escaping, Enumeration Parity, Coold
     env.EMAIL_PASSWORD = 'smtp-password-secret';
     env.EMAIL_FROM = 'FoodWeb <noreply@foodweb.app>';
     env.CLIENT_URL = 'https://foodweb-eight-chi.vercel.app///';
+    env.EMAIL_OUTBOX_ENCRYPTION_KEY =
+      '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
     const captured = [];
     const jsonMailer = nodemailer.createTransport({ jsonTransport: true });
@@ -135,7 +147,7 @@ describe('Phase 11 Stage 1 - Email Security, Escaping, Enumeration Parity, Coold
       emailTo: fakeUser.email,
     });
 
-    await new Promise((r) => setTimeout(r, 30));
+    await processOutboxQueue();
     expect(captured).toHaveLength(3);
 
     const verifyHtml = captured[0].parsed.html;
@@ -193,6 +205,7 @@ describe('Phase 11 Stage 1 - Email Security, Escaping, Enumeration Parity, Coold
     expect(activeRes.body.data).toBeNull();
 
     // Token created and email sent ONLY for active account
+    await processOutboxQueue();
     expect(captured).toHaveLength(1);
     expect(captured[0].mailOpts.to).toBe('active@example.com');
     expect(await PasswordResetToken.countDocuments({})).toBe(1);
@@ -212,6 +225,7 @@ describe('Phase 11 Stage 1 - Email Security, Escaping, Enumeration Parity, Coold
 
     await request(app).post('/api/v1/auth/forgot-password').send({ email: user.email });
     await request(app).post('/api/v1/auth/forgot-password').send({ email: user.email });
+    await processOutboxQueue();
 
     expect(captured).toHaveLength(2);
     const extractToken = (text) => new URL(text.match(/https?:\/\/\S+/)[0]).searchParams.get('token');
@@ -284,6 +298,7 @@ describe('Phase 11 Stage 1 - Email Security, Escaping, Enumeration Parity, Coold
     });
     expect(regRes.status).toBe(201);
     const token = regRes.body.data.accessToken;
+    await processOutboxQueue();
     expect(captured).toHaveLength(1);
 
     // Immediate concurrent resendVerification hits per-email cooldown (429 + Retry-After)
@@ -303,6 +318,7 @@ describe('Phase 11 Stage 1 - Email Security, Escaping, Enumeration Parity, Coold
       request(app).post('/api/v1/auth/resend-verification').set('Authorization', `Bearer ${token}`),
     ]);
     expect([postExpire1.status, postExpire2.status].sort((a, b) => a - b)).toEqual([200, 429]);
+    await processOutboxQueue();
     expect(captured).toHaveLength(2);
 
     // Concurrent forgot-password requests (even with mixed casing/whitespace) -> strictly ONE reset token/email
@@ -318,6 +334,7 @@ describe('Phase 11 Stage 1 - Email Security, Escaping, Enumeration Parity, Coold
       expect(r.body).toEqual(bodies[0]);
       expect(r.body.data).toBeNull();
     });
+    await processOutboxQueue();
     expect(captured).toHaveLength(3);
     expect(await PasswordResetToken.countDocuments({})).toBe(1);
 
@@ -425,6 +442,11 @@ describe('Phase 11 Stage 1 - Email Security, Escaping, Enumeration Parity, Coold
     env.JWT_ACCESS_SECRET = 'a'.repeat(32);
     env.JWT_REFRESH_SECRET = 'b'.repeat(32);
     env.COOKIE_SECRET = 'c'.repeat(32);
+    env.CLIENT_URL = 'https://foodweb-eight-chi.vercel.app/';
+    env.EMAIL_OUTBOX_ENCRYPTION_KEY = '';
+    expect(() => validateSecurityEnv()).toThrow(/EMAIL_OUTBOX_ENCRYPTION_KEY/);
+    env.EMAIL_OUTBOX_ENCRYPTION_KEY =
+      '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
     env.CLIENT_URL = 'http://insecure.example.com';
     expect(() => validateSecurityEnv()).toThrow(/HTTPS/);
     env.CLIENT_URL = 'https://foodweb-eight-chi.vercel.app/';
@@ -497,6 +519,7 @@ describe('Phase 11 Stage 1 - Email Security, Escaping, Enumeration Parity, Coold
       expect(r.body).toEqual(firstA.body);
       expect(r.body.data).toBeNull();
     }
+    await processOutboxQueue();
     expect(captured).toHaveLength(1);
 
     // 4. Atomic password reset preserves unused token & original password if User.prototype.save fails

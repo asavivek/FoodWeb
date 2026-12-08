@@ -342,6 +342,16 @@ export const createOrder = asyncHandler(async (req, res) => {
       relatedOrderId: order._id,
       relatedUrl: `/account/orders/${order._id}`,
       emailTo: req.user.email,
+      recipientName: req.user.name,
+      dedupeKey: `order_placed:${order._id.toString()}:customer`,
+      templateKey: 'ORDER_CONFIRMATION',
+      templateData: {
+        orderId: order._id.toString(),
+        orderNumber: order.orderNumber,
+        restaurantName: restaurant.restaurantName,
+        total: order.total,
+        paymentMethod: order.paymentMethod,
+      },
     }),
     createNotification({
       userId: restaurant.ownerId,

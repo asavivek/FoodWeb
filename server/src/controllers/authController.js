@@ -14,7 +14,9 @@ import {
   setAuthCookies,
   verifyRefreshToken,
 } from '../utils/jwt.js';
-import { sendPasswordResetEmail, sendVerificationEmail } from '../services/emailService.js';
+import { isEmailConfigured } from '../services/emailService.js';
+import { enqueueEmail } from '../services/emailOutboxService.js';
+import { isOutboxEncryptionConfigured } from '../utils/cryptoBox.js';
 import { claimEmailCooldown, seedEmailCooldown } from '../services/cooldownService.js';
 import { env } from '../config/env.js';
 import { runWithOptionalTransaction } from '../config/db.js';
@@ -105,8 +107,18 @@ export const register = asyncHandler(async (req, res) => {
     });
   }
 
-  const emailResult = await sendVerificationEmail(user, rawVerifyToken);
-  await seedEmailCooldown('EMAIL_VERIFICATION', user.email).catch(() => {});
+  const emailQueueRes = await enqueueEmail({
+    dedupeKey: `verify_email:${user._id.toString()}:initial`,
+    templateKey: 'VERIFY_EMAIL',
+    recipientUserId: user._id,
+    recipientEmail: user.email,
+    recipientName: user.name,
+    subject: 'Verify your FoodWeb email address',
+    sensitivePayload: { rawToken: rawVerifyToken },
+  });
+  if (emailQueueRes.queued) {
+    await seedEmailCooldown('EMAIL_VERIFICATION', user.email).catch(() => {});
+  }
   setAuthCookies(res, accessToken, refreshToken);
 
   await recordActivity({
@@ -126,7 +138,8 @@ export const register = asyncHandler(async (req, res) => {
       user: user.toSafeJSON(),
       restaurant,
       accessToken,
-      emailVerificationSent: emailResult.sent,
+      emailVerificationQueued: Boolean(emailQueueRes.queued),
+      emailVerificationSent: false,
     },
   });
 });
@@ -406,13 +419,38 @@ export const resendVerification = asyncHandler(async (req, res) => {
   user.emailVerificationExpires = new Date(Date.now() + 24 * 60 * 60 * 1000);
   await user.save();
 
-  const emailResult = await sendVerificationEmail(user, rawVerifyToken);
+  const emailQueueRes = await enqueueEmail({
+    dedupeKey: `verify_email:${user._id.toString()}:${hashToken(rawVerifyToken).slice(0, 16)}`,
+    templateKey: 'VERIFY_EMAIL',
+    recipientUserId: user._id,
+    recipientEmail: user.email,
+    recipientName: user.name,
+    subject: 'Verify your FoodWeb email address',
+    sensitivePayload: { rawToken: rawVerifyToken },
+  });
+
+  const smtpConfigured = isEmailConfigured();
+  const encryptionConfigured = isOutboxEncryptionConfigured();
+  const queued = Boolean(emailQueueRes.queued);
+
+  let statusMessage = 'Verification email could not be queued.';
+  if (queued) {
+    statusMessage = smtpConfigured
+      ? 'Verification email queued for delivery.'
+      : 'Verification email queued. Configure SMTP credentials to deliver emails.';
+  } else if (!encryptionConfigured) {
+    statusMessage = 'Verification token generated. Email encryption is not configured.';
+  }
+
   return sendSuccess(res, {
     statusCode: 200,
-    message: emailResult.sent
-      ? 'Verification email sent.'
-      : 'Verification token generated. Configure SMTP credentials to deliver emails.',
-    data: { emailSent: emailResult.sent, emailConfigured: emailResult.configured },
+    message: statusMessage,
+    data: {
+      emailQueued: queued,
+      emailSent: false,
+      emailConfigured: smtpConfigured,
+      encryptionConfigured,
+    },
   });
 });
 
@@ -451,10 +489,19 @@ export const forgotPassword = asyncHandler(async (req, res) => {
       expiresAt: new Date(Date.now() + 30 * 60 * 1000),
     });
 
-    const emailResult = await sendPasswordResetEmail(user, rawToken);
-    if (!emailResult.sent && emailResult.configured && env.NODE_ENV !== 'test') {
-      console.warn('[AuthEmailWarning] Password reset email failed to send', {
+    const emailQueueRes = await enqueueEmail({
+      dedupeKey: `password_reset:${user._id.toString()}:${hashToken(rawToken).slice(0, 16)}`,
+      templateKey: 'PASSWORD_RESET',
+      recipientUserId: user._id,
+      recipientEmail: user.email,
+      recipientName: user.name,
+      subject: 'Reset your FoodWeb password',
+      sensitivePayload: { rawToken },
+    });
+    if (!emailQueueRes.queued && env.NODE_ENV !== 'test') {
+      console.warn('[AuthEmailWarning] Password reset email was not queued', {
         userId: user._id.toString(),
+        reason: emailQueueRes.reason || 'UNKNOWN',
       });
     }
 

@@ -35,6 +35,7 @@ export const env = {
     process.env.EMAIL_COOLDOWN_SECONDS !== undefined && process.env.EMAIL_COOLDOWN_SECONDS !== ''
       ? Number(process.env.EMAIL_COOLDOWN_SECONDS)
       : 60,
+  EMAIL_OUTBOX_ENCRYPTION_KEY: process.env.EMAIL_OUTBOX_ENCRYPTION_KEY || '',
   GOOGLE_MAPS_API_KEY: process.env.GOOGLE_MAPS_API_KEY || '',
 };
 
@@ -103,18 +104,47 @@ export function getPrimaryClientUrl() {
 }
 
 export function validateSecurityEnv() {
-  if (env.NODE_ENV === 'production') {
+  const rawOutboxKey = String(env.EMAIL_OUTBOX_ENCRYPTION_KEY || '').trim();
+  const isProd = env.NODE_ENV === 'production';
+
+  if (isProd) {
     const required = [
       'MONGODB_URI',
       'JWT_ACCESS_SECRET',
       'JWT_REFRESH_SECRET',
       'COOKIE_SECRET',
       'CLIENT_URL',
+      'EMAIL_OUTBOX_ENCRYPTION_KEY',
     ];
     const missing = required.filter((k) => !env[k]);
     if (missing.length > 0) {
       throw new Error(`Missing required production environment variables: ${missing.join(', ')}`);
     }
     normalizeAndValidateClientUrl(env.CLIENT_URL, { isProduction: true });
+  }
+
+  // Validate EMAIL_OUTBOX_ENCRYPTION_KEY format and strength independently of SMTP configuration
+  if (rawOutboxKey) {
+    let validKey = false;
+    let decoded = null;
+    if (/^[0-9a-f]{64}$/i.test(rawOutboxKey)) {
+      decoded = Buffer.from(rawOutboxKey, 'hex');
+      validKey = decoded.length === 32;
+    } else {
+      const normalized = rawOutboxKey.replace(/\s+/g, '');
+      const b64 = Buffer.from(normalized, 'base64');
+      if (
+        b64.length === 32 &&
+        b64.toString('base64').replace(/=+$/, '') === normalized.replace(/=+$/, '')
+      ) {
+        decoded = b64;
+        validKey = true;
+      }
+    }
+    if (!validKey || !decoded || new Set(decoded).size < 8) {
+      throw new Error(
+        'EMAIL_OUTBOX_ENCRYPTION_KEY must be a strong 32-byte key (64-char hex or base64) with sufficient entropy.'
+      );
+    }
   }
 }

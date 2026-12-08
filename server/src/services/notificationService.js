@@ -1,8 +1,8 @@
 import { Notification } from '../models/Notification.js';
 import { emitToUser } from '../sockets/index.js';
 import { SOCKET_EVENTS } from '../utils/constants.js';
-import { escapeHtml, stripHeaderControlChars } from '../utils/html.js';
-import { sendEmail } from './emailService.js';
+import { stripHeaderControlChars } from '../utils/html.js';
+import { enqueueEmail } from './emailOutboxService.js';
 
 export async function createNotification({
   userId,
@@ -12,6 +12,10 @@ export async function createNotification({
   relatedOrderId = null,
   relatedUrl = '',
   emailTo = null,
+  recipientName = '',
+  dedupeKey = '',
+  templateKey = 'GENERIC_NOTIFICATION',
+  templateData = {},
 }) {
   const notification = await Notification.create({
     userId,
@@ -25,17 +29,41 @@ export async function createNotification({
   emitToUser(userId, SOCKET_EVENTS.NOTIFICATION_NEW, { notification });
 
   if (emailTo) {
-    const safeTitle = escapeHtml(title);
-    const safeMessage = escapeHtml(message);
     const cleanSubject = stripHeaderControlChars(`FoodWeb — ${title}`);
+    const resolvedDedupeKey =
+      String(dedupeKey || '').trim() || `notif:${notification._id.toString()}`;
 
-    // Fire-and-forget transactional email with sanitized HTML content
-    sendEmail({
-      to: emailTo,
-      subject: cleanSubject,
-      text: `${title}\n\n${message}`,
-      html: `<div style="font-family:sans-serif;padding:20px;"><h3 style="color:#F15A24;">${safeTitle}</h3><p>${safeMessage}</p></div>`,
-    }).catch(() => {});
+    try {
+      const enqueueRes = await enqueueEmail({
+        dedupeKey: resolvedDedupeKey,
+        templateKey,
+        recipientUserId: userId,
+        recipientEmail: emailTo,
+        recipientName,
+        subject: cleanSubject,
+        templateData: {
+          title,
+          message,
+          category,
+          relatedOrderId: relatedOrderId ? relatedOrderId.toString() : '',
+          ...templateData,
+        },
+      });
+
+      if (!enqueueRes.persisted && !enqueueRes.duplicate && process.env.NODE_ENV !== 'test') {
+        console.warn('[NotificationEmailWarning] Outbox enqueue did not persist', {
+          category,
+          reason: enqueueRes.reason || 'Unknown error',
+        });
+      }
+    } catch (err) {
+      if (process.env.NODE_ENV !== 'test') {
+        console.warn('[NotificationEmailWarning] Unexpected enqueue error', {
+          category,
+          code: err?.code || 'OUTBOX_ERROR',
+        });
+      }
+    }
   }
 
   return notification;

@@ -795,3 +795,133 @@
 - **Frontend Test Suite (`npm --workspace=client run test`):** `8/8` files passed, `24/24` tests passed (no client files modified in Stage 1; build unaffected).
 - **Production Dependency Audits (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
 - **Remaining Stage 2+ Work / Limitations:** Reliable persistent retry queue / `EmailLog` + idempotency deduplication, responsive branded order/refund/support HTML templates, full controller event wiring (payments, webhooks, restaurant/delivery milestones, support replies, security alerts), and live SMTP delivery tests remain scheduled for Stage 2+.
+
+---
+
+## Phase 11 – Stage 2 Audit: Persistent Email Outbox & Delivery Engine (Audit Only)
+
+> **Audit Scope:** Audit-only architecture and reliability review starting from Stage 1 commit `256ec7e`. Zero application files, dependencies, environment variables, or production data modified.
+
+### 1. Existing Architecture Inspected
+- **Email & Cooldown Layer:** [emailService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/emailService.js), [notificationService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/notificationService.js), [EmailCooldown.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/EmailCooldown.js), [cooldownService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/cooldownService.js), [html.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/utils/html.js).
+- **Models & Controllers:** [User.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/User.js), [Notification.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Notification.js), [PasswordResetToken.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/PasswordResetToken.js), [Order.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Order.js), [Payment.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Payment.js), [Restaurant.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Restaurant.js), [DeliveryAssignment.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/DeliveryAssignment.js), [SupportTicket.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/SupportTicket.js), [authController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/authController.js), [orderController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/orderController.js), [restaurantOrderController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/restaurantOrderController.js), [paymentController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/paymentController.js), [deliveryController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/deliveryController.js), [supportController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/supportController.js), [adminController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/adminController.js).
+- **Infrastructure & Lifecycle:** [db.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/config/db.js) (`runWithOptionalTransaction`, `ensureSafeIndexes`), [env.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/config/env.js), [server.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/server.js) (`bootstrap`, `setupGracefulShutdown`), [app.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/app.js) (`/api/v1/health`), [sockets/index.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/sockets/index.js), [emailSecurity.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/emailSecurity.test.js), [services.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/services.test.js).
+
+### 2. Current Reliability & Architectural Gaps
+1. **Zero Durability / Lost Retries:** `notificationService.js` executes `sendEmail(...).catch(() => {})` as an ephemeral promise — any transient SMTP `4xx`/timeout permanently drops the email.
+2. **Synchronous Blocking on Auth Routes:** `register`, `resendVerification`, and `forgotPassword` await `sendEmail()` inline inside request handlers (up to `35s` combined Nodemailer connect/greeting/socket timeout).
+3. **No Event Deduplication (`dedupeKey`):** `Order` has `idempotencyKey` and `Payment` has `processedWebhookIds`, yet email dispatch has no cross-process deduplication key (`order_placed`, `payment_captured`, `refund_processed`, `statusVersion` transitions).
+4. **Render Free-Tier Spin-Down Vulnerability:** Render's Free web service sleeps after 15 minutes of idle time and restarts on deploys; pure in-memory timers (`setTimeout`) lose pending retries across restarts.
+5. **Sensitive Token Handling Boundary:** Auth verification and password reset links contain single-use secret tokens. Persisting raw tokens or verification/reset URLs inside an outbox collection would violate token confidentiality.
+
+### 3. Proposed Data Model & Indexes (`server/src/models/EmailOutbox.js`)
+- **Fields:**
+  - `dedupeKey`: `String` (required, unique, trimmed — e.g. `order:placed:<orderId>:customer`, `payment:captured:<paymentId>`, `refund:processed:<refundId>`)
+  - `templateKey`: `String` (required, indexed enum of supported non-secret email templates)
+  - `recipientUserId`: `ObjectId` (`ref: 'User'`, default `null`, indexed)
+  - `recipientEmail`: `String` (required, lowercase, trimmed — never logged to stdout; retained strictly until TTL cleanup)
+  - `subject`: `String` (required, sanitized via `stripHeaderControlChars`, maxlength `200`)
+  - `templateData`: `Mixed` (allowlisted minimal business fields such as `orderNumber`, `restaurantName`, `total`, `status`, `refundAmount`, `ticketNumber`, explicitly stripping `password`, `token`, `rawToken`, `resetUrl`, `verifyUrl`, `secret`, `signature`)
+  - `status`: `String` (`enum: ['PENDING', 'PROCESSING', 'SENT', 'FAILED']`, default `'PENDING'`, indexed)
+  - `attempts`: `Number` (default `0`, `min: 0`, `max: 3`)
+  - `maxAttempts`: `Number` (default `3`)
+  - `nextAttemptAt`: `Date` (default `Date.now`, indexed)
+  - `lastAttemptAt`: `Date` (`default: null`)
+  - `lockedAt`: `Date` (`default: null` — lock timestamp for crash recovery)
+  - `workerId`: `String` (`default: ''`)
+  - `sentAt`: `Date` (`default: null`)
+  - `lastError`: `String` (`default: ''` — sanitized via `sanitizeSmtpError()`, never storing credentials, `EMAIL_HOST`, emails, IPs, or stack traces)
+  - `providerMessageId`: `String` (`default: ''`)
+  - `expiresAt`: `Date` (`default: null` — TTL expiration set when transitioning to `SENT` or `FAILED` e.g. `+30 days` to cap collection growth)
+  - `timestamps: true` (`createdAt`, `updatedAt`)
+- **Indexes:**
+  - `{ dedupeKey: 1 }` (`unique: true`)
+  - `{ status: 1, nextAttemptAt: 1, attempts: 1 }` (primary worker claim index)
+  - `{ status: 1, lockedAt: 1 }` (stale `PROCESSING` lock recovery index)
+  - `{ recipientUserId: 1, createdAt: -1 }` (audit / history lookup)
+  - `{ expiresAt: 1 }` (`expireAfterSeconds: 0` TTL index)
+
+### 4. Worker & Retry Design
+- **Bounded Exponential Backoff (Max 3 Attempts):**
+  - Attempt 1 (immediate worker tick) -> failure schedules `nextAttemptAt = now + 60s` (`attempts = 1`, `status = 'PENDING'`).
+  - Attempt 2 -> failure schedules `nextAttemptAt = now + 300s` (`attempts = 2`, `status = 'PENDING'`).
+  - Attempt 3 (`attempts >= maxAttempts`) -> terminal `status = 'FAILED'`, sets `expiresAt = now + 30d`, emits PII-free warning log (`{ jobId, templateKey, attempts, code }`), stops retrying.
+- **Atomic Claiming Across Concurrent Workers:**
+  - Worker claims the next ready job using atomic `EmailOutbox.findOneAndUpdate({ status: 'PENDING', nextAttemptAt: { $lte: now }, attempts: { $lt: 3 } }, { $set: { status: 'PROCESSING', lockedAt: now, workerId, lastAttemptAt: now }, $inc: { attempts: 1 } }, { sort: { nextAttemptAt: 1, createdAt: 1 }, new: true })`. MongoDB document-level write locks guarantee only one worker claims and dispatches any job.
+- **Stale `PROCESSING` Recovery (Server Crash / Render Sleep Recovery):**
+  - On `bootstrap()` startup **and** prior to each worker batch, stale locks (`status: 'PROCESSING'`, `lockedAt <= now - 120_000`, well above `10s+10s+15s` Nodemailer timeouts) are atomically reset to `PENDING` (`lockedAt: null`, `nextAttemptAt: now`) when `attempts < maxAttempts`, or transitioned to `FAILED` if `attempts >= maxAttempts`.
+- **SMTP Unconfigured Behaviour:**
+  - When `!isEmailConfigured()`, `enqueueEmail()` returns `{ queued: false, configured: false }` cleanly without growing a backlog of dead `FAILED` rows. If pre-existing `PENDING` jobs exist while SMTP becomes unconfigured, the worker pauses and returns without burning retry `attempts`.
+- **Execution & Shutdown Lifecycle ([server.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/server.js)):**
+  - Register `EmailOutbox` in `ensureSafeIndexes()`.
+  - Trigger non-blocking immediate kick (`setImmediate` / uncaught-safe async call) when jobs are enqueued, backed by a re-entrancy-guarded `15s` interval poller (`.unref()`).
+  - Clear worker interval and wait for active in-flight dispatch inside `setupGracefulShutdown()` before disconnecting MongoDB.
+
+### 5. Non-Blocking Integration Points
+- **Strict Post-Commit Rule:** All transactional controllers ([orderController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/orderController.js), [restaurantOrderController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/restaurantOrderController.js), [paymentController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/paymentController.js), [deliveryController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/deliveryController.js), [adminController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/adminController.js)) enqueue notifications **only after** `runWithOptionalTransaction()` commits, wrapped in non-throwing handlers so **neither outbox DB failures nor SMTP failures** can reject order placement, payment verification, Razorpay webhooks, or status transitions.
+- **`notificationService.js` Integration:** Preserve existing DB `Notification` creation and Socket.IO `NOTIFICATION_NEW` emission cleanly; replace direct fire-and-forget `sendEmail(...).catch(() => {})` with `enqueueEmail(...)` keyed by explicit `dedupeKey` when provided.
+- **Auth Token Boundary:** Registration verification and password-reset links contain single-use secrets (`rawToken`); **never store raw tokens or secret reset/verification URLs in `EmailOutbox`**. Keep auth emails ephemeral (optional fast non-blocking dispatch or audit status log with `templateData: {}` only).
+- **Paid vs Unpaid Orders:** Ensure customer/restaurant order confirmation emails on `RAZORPAY` orders trigger upon payment capture (`verifyPayment` / `payment.captured` webhook) rather than unconfirmed `PENDING` payment placement.
+
+### 6. Security Considerations
+- **No PII or Secrets in Logs:** Worker & `notificationService` structured logs emit only `{ jobId, templateKey, status, attempts, code }` — never `recipientEmail`, `EMAIL_*` secrets, `EMAIL_HOST`, tokens, or HTML bodies.
+- **Idempotency & Concurrency:** `dedupeKey` unique index handles `11000` duplicates silently as `{ duplicate: true }`; atomic `findOneAndUpdate` prevents double-sending across instances; `attempts >= maxAttempts` caps retry storms cleanly.
+- **Queue Growth & Retention:** 30-day TTL on `expiresAt` (`SENT`/`FAILED`) keeps MongoDB storage bounded; batch limits (`limit = 10`) prevent event-loop saturation on Render wakeups.
+- **Validation & Rate Limiting:** Existing IP + HMAC per-email cooldowns (`EmailCooldown`) remain active; `EmailOutbox` queries are never exposed publicly.
+
+### 7. Stage 2 Testing Plan (100% Offline, No Real SMTP)
+1. Successful enqueue -> `PENDING` -> `PROCESSING` -> `SENT` (`sentAt` & `providerMessageId` populated).
+2. Transient SMTP failure triggers exponential backoff retry (`nextAttemptAt` increases cleanly, `lastError` sanitized) and succeeds on retry.
+3. Maximum retry exhaustion (`3` failures) marks terminal `FAILED`, stops retrying, and sets `expiresAt`.
+4. Duplicate `dedupeKey` submissions insert once (`11000` handled gracefully) and send strictly `1` email.
+5. Concurrent workers claiming the same pending job (`Promise.all`) result in strictly `1` worker acquiring lock and `1` email sent.
+6. Stale `PROCESSING` job recovery resets timed-out locks cleanly on worker recovery / startup (`attempts < 3` -> `PENDING`; `attempts >= 3` -> `FAILED`).
+7. SMTP unconfigured (`!isEmailConfigured()`) skips enqueuing / pauses retries cleanly without failing business APIs or exhausting attempts.
+8. Outbox database failure isolation (`EmailOutbox.create` mocked error) still returns success on order creation, payment verification, and status transitions with in-app/Socket intact.
+9. Server restart recovery simulates leftover `PENDING` and stale `PROCESSING` jobs picked up cleanly by fresh worker boot.
+10. Non-blocking dispatch confirms slow/hanging SMTP does not block `POST /api/v1/orders` or `POST /api/v1/payments/verify`.
+
+### 8. Ordered Implementation Stages (Stage 2 Breakdown)
+- **Step 1:** Create `EmailOutbox.js` model + indexes and register in `server.js` `ensureSafeIndexes()`.
+- **Step 2:** Implement `emailOutboxService.js` (`enqueueEmail`, `renderOutboxEmail`, `claimNextEmailJob`, `recoverStaleProcessingJobs`, `processOutboxBatch`, `startEmailWorker`, `stopEmailWorker`) with allowlisted non-secret `templateData` validation + `EmailOutbox` test/retry support.
+- **Step 3:** Refactor `notificationService.js` to route `emailTo` through `enqueueEmail()` (with backward-compatible non-throwing fallback), and wire `bootstrap()` / `setupGracefulShutdown()` in `server.js`.
+- **Step 4:** Wire `dedupeKey` & `emailTo` safely on post-commit business events (COD/captured order confirmation, payment capture/failure/webhooks, restaurant/delivery status milestones, refunds, support updates, admin/security notifications) without breaking existing tests.
+- **Step 5:** Implement comprehensive offline Vitest suite covering all 10 scenarios above, verify full backend/frontend suites & audits, and run security review.
+
+### 9. Risks & Unresolved Decisions
+- **Render Free-Tier Sleep Windows:** Because Render Free sleeps after 15 minutes of inactivity, queued retries (`+1m`, `+5m`) are persisted safely in MongoDB Atlas and will execute immediately once any incoming request or health check wakes Render, rather than relying solely on in-process timers.
+- **Auth Verification/Reset Non-Persistence Tradeoff:** To strictly uphold zero raw-token persistence in logs/outbox, Stage 2 will keep auth reset/verification token delivery non-persisted (fast dispatch / non-blocking auth response) rather than storing raw tokens in `EmailOutbox`.
+- **Unpaid Razorpay Confirmation Policy:** Confirm before wiring `orderController.js` whether customer `ORDER_CONFIRMATION` emails for `RAZORPAY` orders should wait strictly for `PAID` confirmation (recommended to prevent premature emails for dismissed checkouts).
+
+---
+
+### Phase 11 Stage 2 Implementation & Verification Results (2026-12-08)
+
+> **Stage 2 Status:** **COMPLETE (Local Verification Passed — Uncommitted, Pending Review)**  
+> **SMTP & Encryption Keys Status:** **Unconfigured** (`EMAIL_HOST`, `EMAIL_USER`, `EMAIL_PASSWORD`, and `EMAIL_OUTBOX_ENCRYPTION_KEY` remain unset; zero real emails sent).
+
+#### Implemented Architecture
+1. **Persistent Outbox Model ([EmailOutbox.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/EmailOutbox.js)):**
+   - Stores `dedupeKey` (unique), `templateKey`, `recipientUserId`, `recipientEmail`, `recipientName`, sanitized `subject`, allowlisted secret-free `templateData`, `encryptedPayload` (`aes-256-gcm` envelope), `status` (`PENDING`, `PROCESSING`, `SENT`, `FAILED`), `attempts`, `maxAttempts` (`3`), `nextAttemptAt`, `lastAttemptAt`, `lockedAt`, `workerId`, `sentAt`, sanitized `lastError`, `providerMessageId`, `expiresAt`, and timestamps.
+   - **Indexes & Retention:** Unique `{ dedupeKey: 1 }`, worker claim `{ status: 1, nextAttemptAt: 1, createdAt: 1 }`, stale lease recovery `{ status: 1, lockedAt: 1 }`, `{ recipientUserId: 1, createdAt: -1 }`, and partial TTL `{ expiresAt: 1 }` (`expireAfterSeconds: 0`, `partialFilterExpression: { expiresAt: { $type: 'date' } }`). `expiresAt` (+30 days) is **only** populated on terminal `SENT`/`FAILED` transitions so `PENDING` and `PROCESSING` jobs never TTL-expire.
+2. **AES-256-GCM Payload Encryption ([cryptoBox.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/utils/cryptoBox.js), [env.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/config/env.js), [.env.example](file:///d:/Full%20Stack%20Projects/Project%201/.env.example)):**
+   - Dedicated `EMAIL_OUTBOX_ENCRYPTION_KEY` (32-byte hex or base64 with at least 8 distinct byte values, never auto-generated in production) validated **independently of SMTP configuration** at startup via `validateSecurityEnv()` and `startEmailWorker()` (required unconditionally in production whether SMTP is configured or not, and format/entropy-validated whenever provided in any environment).
+   - Verification and password-reset tokens are encrypted via AES-256-GCM (random 12-byte IV, AAD `'foodweb-email-outbox-v1'`, 16-byte auth tag) before persistence, decrypted strictly in memory immediately prior to dispatch (enforcing exact 12-byte IV, exact 16-byte auth tag, `authTagLength: 16`, malformed envelope rejection, and non-leaking generic decryption errors; never logged), and cleared (`encryptedPayload: null`) on `SENT` delivery or terminal `FAILED` exhaustion. Missing, invalid, or weak encryption keys fail sensitive-email enqueueing safely without plaintext fallback (`persisted: false, queued: false`), while ordinary non-sensitive email jobs remain queueable without the key (staying `PENDING` when SMTP is unconfigured).
+3. **Worker, Retries & Crash Recovery ([emailOutboxService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/emailOutboxService.js), [server.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/server.js)):**
+   - **Atomic Claims, Lease Fencing & Backoff:** `claimNextPendingEmailJob()` uses atomic `findOneAndUpdate` across instances, retrying failures up to `3` attempts with `1m` and `5m` delays before transitioning to terminal `FAILED`. All outcome writes in `deliverClaimedEmailJob()` (`SENT`, `FAILED`, retry/`PENDING`, and unconfigured reverts) are fenced via `applyFencedJobUpdate()` on `{ _id, status: 'PROCESSING', workerId }` so an expired worker cannot overwrite a newer worker's state.
+   - **Crash & Lease Recovery:** `recoverStaleProcessingJobs()` resets stale `PROCESSING` leases (`lockedAt <= now - 120s`) on `bootstrap()` and each worker batch.
+   - **Unconfigured SMTP Safety:** Jobs queued while `!isEmailConfigured()` remain safely `PENDING` (`attempts: 0`, `expiresAt: null`) and deliver automatically once SMTP is configured.
+   - **At-Least-Once Semantics:** Delivery is **at-least-once** (not exactly-once); a process crash occurring after SMTP acceptance but before `SENT` persistence in MongoDB can trigger a duplicate delivery after stale-lease recovery.
+   - **Lifecycle:** `startEmailWorker()` runs startup recovery, non-blocking immediate wake-ups, and a `15s` `.unref()` poller; `stopEmailWorker()` drains in-flight work cleanly inside `setupGracefulShutdown()`.
+4. **Non-Blocking Integration Points ([notificationService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/notificationService.js), [orderController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/orderController.js), [authController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/authController.js), [emailService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/emailService.js)):**
+   - Order placement commits before `createNotification` + `enqueueEmail` (`dedupeKey: order_placed:<orderId>:customer`). Outbox DB errors or slow/failing SMTP never abort orders, payments, or status transitions and are logged safely without PII/secrets.
+   - Registration and resend verification report accurate `emailVerificationQueued` / `emailQueued` flags reflecting true DB persistence (and `register` skips `seedEmailCooldown` if enqueue fails); `forgotPassword` retains Stage 1 anti-enumeration parity.
+
+#### Verification Results (Post-Edit)
+- **Stage 2 Outbox Test Suite ([emailOutbox.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/emailOutbox.test.js)):** `7/7` multi-scenario integration test groups passed (`15/15` core outbox scenarios plus decoupled key-validation/no-plaintext-fallback, `workerId`/`PROCESSING` lease-fencing across `SENT`/`RETRY`/`FAILED`, and strict AES-GCM IV/authTag/tampered-ciphertext rejection tests).
+- **Stage 1 Email Security Suite ([emailSecurity.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/emailSecurity.test.js)):** `6/6` passed.
+- **Full Backend Test Suite (`npm --workspace=server run test`):** `15/15` files passed, `73/73` tests passed.
+- **Full Frontend Test Suite (`npm --workspace=client run test`):** `8/8` files passed, `24/24` tests passed.
+- **Builds & Syntax Verification:** `node --check` passed on all `server/src/**/*.js` files (backend uses Node ESM with no bundle step); `npm --workspace=client run build` (`vite build`) succeeded cleanly (`✓ built in 9.74s`).
+- **Production Dependency Audits (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
+- **Known Limitations:** Delivery guarantees remain at-least-once across mid-SMTP-commit crashes; Render Free spin-down pauses polling until the next HTTP/health wake-up (queued jobs persist safely in MongoDB Atlas across sleeps); rich Stage 3 templates and additional lifecycle triggers (payment capture/webhooks, restaurant/delivery milestones, refunds, support tickets, security alerts) await Stage 3 approval.

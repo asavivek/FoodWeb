@@ -8,6 +8,10 @@ import { Restaurant } from './models/Restaurant.js';
 import { DeliveryAssignment } from './models/DeliveryAssignment.js';
 import { Refund } from './models/Refund.js';
 import { Transaction } from './models/Transaction.js';
+import { EmailCooldown } from './models/EmailCooldown.js';
+import { PasswordResetToken } from './models/PasswordResetToken.js';
+import { EmailOutbox } from './models/EmailOutbox.js';
+import { startEmailWorker, stopEmailWorker } from './services/emailOutboxService.js';
 
 export function setupGracefulShutdown(httpServer, { onExit } = {}) {
   let shuttingDown = false;
@@ -37,6 +41,7 @@ export function setupGracefulShutdown(httpServer, { onExit } = {}) {
       if (httpServer && httpServer.listening) {
         await new Promise((resolve) => httpServer.close(() => resolve()));
       }
+      await stopEmailWorker();
       await disconnectDB();
       clearTimeout(forceTimer);
       if (onExit) onExit(0);
@@ -55,7 +60,16 @@ export function setupGracefulShutdown(httpServer, { onExit } = {}) {
 async function bootstrap() {
   validateSecurityEnv();
   await connectDB();
-  await ensureSafeIndexes([Order, Restaurant, DeliveryAssignment, Refund, Transaction]);
+  await ensureSafeIndexes([
+    Order,
+    Restaurant,
+    DeliveryAssignment,
+    Refund,
+    Transaction,
+    EmailCooldown,
+    PasswordResetToken,
+    EmailOutbox,
+  ]);
 
   const app = createApp();
   const httpServer = http.createServer(app);
@@ -76,6 +90,7 @@ async function bootstrap() {
   httpServer.listen(env.PORT, '0.0.0.0', () => {
     console.log(`FoodWeb server running in ${env.NODE_ENV} mode on port ${env.PORT}`);
   });
+  await startEmailWorker();
 }
 
 if (process.argv[1] && process.argv[1].endsWith('server.js')) {

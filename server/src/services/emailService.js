@@ -159,7 +159,7 @@ function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function sanitizeSmtpError(err) {
+export function sanitizeSmtpError(err) {
   let msg = String(err?.message || 'Unable to send email through SMTP transport.').split(/[\r\n]/)[0];
   if (env.EMAIL_PASSWORD && env.EMAIL_PASSWORD.length >= 4) {
     msg = msg.split(env.EMAIL_PASSWORD).join('<redacted>');
@@ -242,7 +242,7 @@ export async function sendEmail({ to, subject, html, text, from }) {
   }
 }
 
-export async function sendVerificationEmail(user, rawToken) {
+export function renderVerificationEmail(user, rawToken) {
   const isProduction = env.NODE_ENV === 'production';
   const clientUrl = getPrimaryClientUrl();
   const verifyUrl = sanitizeEmailUrl(
@@ -252,8 +252,7 @@ export async function sendVerificationEmail(user, rawToken) {
   const safeName = escapeHtml(user.name);
   const safeVerifyUrl = escapeHtml(verifyUrl);
 
-  return sendEmail({
-    to: user.email,
+  return {
     subject: 'Verify your FoodWeb email address',
     text: `Hi ${user.name || 'there'}, verify your FoodWeb email by visiting: ${verifyUrl}`,
     html: `
@@ -265,10 +264,18 @@ export async function sendVerificationEmail(user, rawToken) {
         <p style="margin-top:16px;color:#666;font-size:13px;">This link expires in 24 hours.</p>
       </div>
     `,
+  };
+}
+
+export async function sendVerificationEmail(user, rawToken) {
+  const rendered = renderVerificationEmail(user, rawToken);
+  return sendEmail({
+    to: user.email,
+    ...rendered,
   });
 }
 
-export async function sendPasswordResetEmail(user, rawToken) {
+export function renderPasswordResetEmail(user, rawToken) {
   const isProduction = env.NODE_ENV === 'production';
   const clientUrl = getPrimaryClientUrl();
   const resetUrl = sanitizeEmailUrl(
@@ -278,8 +285,7 @@ export async function sendPasswordResetEmail(user, rawToken) {
   const safeName = escapeHtml(user.name);
   const safeResetUrl = escapeHtml(resetUrl);
 
-  return sendEmail({
-    to: user.email,
+  return {
     subject: 'Reset your FoodWeb password',
     text: `Hi ${user.name || 'there'}, reset your FoodWeb password here: ${resetUrl}`,
     html: `
@@ -291,5 +297,13 @@ export async function sendPasswordResetEmail(user, rawToken) {
         <p style="margin-top:16px;color:#666;font-size:13px;">This link expires in 30 minutes. If you did not request this, you can safely ignore this email.</p>
       </div>
     `,
+  };
+}
+
+export async function sendPasswordResetEmail(user, rawToken) {
+  const rendered = renderPasswordResetEmail(user, rawToken);
+  return sendEmail({
+    to: user.email,
+    ...rendered,
   });
 }
