@@ -6,7 +6,7 @@ import { Transaction } from '../models/Transaction.js';
 import { ApiError } from '../utils/ApiError.js';
 import { sendSuccess } from '../utils/ApiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
-import { ORDER_STATUS, PAYMENT_METHOD, PAYMENT_STATUS, ROLES } from '../utils/constants.js';
+import { ORDER_STATUS, PAYMENT_METHOD, PAYMENT_STATUS, ROLES, SOCKET_EVENTS } from '../utils/constants.js';
 import {
   createRazorpayOrder,
   initiateRazorpayRefund,
@@ -17,6 +17,11 @@ import {
 import { createNotification } from '../services/notificationService.js';
 import { recordActivity } from '../services/activityLogService.js';
 import { env } from '../config/env.js';
+import { runWithOptionalTransaction } from '../config/db.js';
+import {
+  assertValidOrderTransition,
+  emitCommittedOrderLifecycle,
+} from '../services/orderLifecycleService.js';
 
 export const createPaymentOrderSchema = z.object({
   orderId: z.string().min(1),
@@ -146,59 +151,111 @@ export const verifyPayment = asyncHandler(async (req, res) => {
       payment.failureReason = 'Invalid Razorpay signature';
       await payment.save();
     }
-    order.paymentStatus = PAYMENT_STATUS.FAILED;
-    await order.save();
+    const failedOrder = await Order.findByIdAndUpdate(
+      order._id,
+      {
+        $set: { paymentStatus: PAYMENT_STATUS.FAILED },
+        $push: {
+          statusHistory: {
+            status: order.orderStatus,
+            updatedBy: req.user._id,
+            note: 'Razorpay payment signature verification failed',
+          },
+        },
+      },
+      { new: true }
+    );
+    emitCommittedOrderLifecycle(failedOrder, SOCKET_EVENTS.ORDER_STATUS);
     throw new ApiError(400, 'Payment signature verification failed.');
   }
 
-  if (payment) {
-    payment.providerPaymentId = razorpayPaymentId;
-    payment.paymentStatus = 'CAPTURED';
-    payment.signatureVerified = true;
-    payment.paymentMethod = paymentMethod || 'RAZORPAY';
-    payment.transactionReference = razorpayPaymentId;
-    await payment.save();
-  } else {
-    await Payment.create({
-      orderId: order._id,
-      customerId: req.user._id,
-      provider: 'RAZORPAY',
-      providerOrderId: razorpayOrderId,
-      providerPaymentId: razorpayPaymentId,
-      amount: order.total,
-      currency: 'INR',
-      paymentMethod: paymentMethod || 'RAZORPAY',
-      paymentStatus: 'CAPTURED',
-      signatureVerified: true,
-      transactionReference: razorpayPaymentId,
-    });
-  }
+  const updatedOrder = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const claimedOrder = await Order.findOneAndUpdate(
+      { _id: order._id, paymentStatus: { $ne: PAYMENT_STATUS.PAID } },
+      {
+        $set: { paymentStatus: PAYMENT_STATUS.PAID },
+        $push: {
+          statusHistory: {
+            status: order.orderStatus,
+            updatedBy: req.user._id,
+            note: 'Online payment verified via Razorpay',
+          },
+        },
+      },
+      { new: true, ...sessionOpts }
+    );
+    if (!claimedOrder) {
+      throw new ApiError(409, 'Payment already verified for this order.');
+    }
 
-  order.paymentStatus = PAYMENT_STATUS.PAID;
-  await order.save();
+    if (payment) {
+      await Payment.findByIdAndUpdate(
+        payment._id,
+        {
+          $set: {
+            providerPaymentId: razorpayPaymentId,
+            paymentStatus: 'CAPTURED',
+            signatureVerified: true,
+            paymentMethod: paymentMethod || 'RAZORPAY',
+            transactionReference: razorpayPaymentId,
+          },
+        },
+        sessionOpts
+      );
+    } else {
+      await Payment.create(
+        [
+          {
+            orderId: order._id,
+            customerId: req.user._id,
+            provider: 'RAZORPAY',
+            providerOrderId: razorpayOrderId,
+            providerPaymentId: razorpayPaymentId,
+            amount: order.total,
+            currency: 'INR',
+            paymentMethod: paymentMethod || 'RAZORPAY',
+            paymentStatus: 'CAPTURED',
+            signatureVerified: true,
+            transactionReference: razorpayPaymentId,
+          },
+        ],
+        sessionOpts
+      );
+    }
 
-  await Transaction.create({
-    orderId: order._id,
-    userId: req.user._id,
-    restaurantId: order.restaurantId,
-    type: 'ORDER_PAYMENT',
-    amount: order.total,
-    status: 'COMPLETED',
-    description: `Razorpay payment captured for order ${order.orderNumber}`,
+    await Transaction.create(
+      [
+        {
+          orderId: claimedOrder._id,
+          userId: req.user._id,
+          restaurantId: claimedOrder.restaurantId,
+          type: 'ORDER_PAYMENT',
+          amount: claimedOrder.total,
+          status: 'COMPLETED',
+          description: `Razorpay payment captured for order ${claimedOrder.orderNumber}`,
+        },
+      ],
+      sessionOpts
+    );
+
+    return claimedOrder;
   });
 
   await createNotification({
     userId: req.user._id,
     title: 'Payment Confirmed',
-    message: `Your payment of ₹${order.total} for order ${order.orderNumber} was verified.`,
+    message: `Your payment of ₹${updatedOrder.total} for order ${updatedOrder.orderNumber} was verified.`,
     category: 'PAYMENT_CONFIRMATION',
-    relatedOrderId: order._id,
-    relatedUrl: `/account/orders/${order._id}`,
+    relatedOrderId: updatedOrder._id,
+    relatedUrl: `/account/orders/${updatedOrder._id}`,
   });
+
+  emitCommittedOrderLifecycle(updatedOrder, SOCKET_EVENTS.ORDER_STATUS);
 
   return sendSuccess(res, {
     message: 'Payment verified successfully.',
-    data: { order },
+    data: { order: updatedOrder },
   });
 });
 
@@ -216,30 +273,89 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
   const paymentEntity = event?.payload?.payment?.entity;
 
   if (eventType === 'payment.captured' && paymentEntity) {
-    const payment = await Payment.findOne({ providerOrderId: paymentEntity.order_id });
-    if (payment && payment.paymentStatus !== 'CAPTURED') {
-      payment.providerPaymentId = paymentEntity.id;
-      payment.paymentStatus = 'CAPTURED';
-      payment.signatureVerified = true;
-      payment.paymentMethod = paymentEntity.method?.toUpperCase() || 'RAZORPAY';
-      payment.rawEvent = event;
-      await payment.save();
-
-      await Order.findByIdAndUpdate(payment.orderId, {
-        $set: { paymentStatus: PAYMENT_STATUS.PAID },
-      });
+    const payment = await Payment.findOneAndUpdate(
+      { providerOrderId: paymentEntity.order_id, paymentStatus: { $ne: 'CAPTURED' } },
+      {
+        $set: {
+          providerPaymentId: paymentEntity.id,
+          paymentStatus: 'CAPTURED',
+          signatureVerified: true,
+          paymentMethod: paymentEntity.method?.toUpperCase() || 'RAZORPAY',
+          transactionReference: paymentEntity.id,
+          rawEvent: event,
+        },
+      },
+      { new: true }
+    );
+    if (payment) {
+      const updatedOrder = await Order.findOneAndUpdate(
+        { _id: payment.orderId, paymentStatus: { $ne: PAYMENT_STATUS.PAID } },
+        [
+          {
+            $set: {
+              paymentStatus: PAYMENT_STATUS.PAID,
+              statusHistory: {
+                $concatArrays: [
+                  '$statusHistory',
+                  [
+                    {
+                      status: '$orderStatus',
+                      updatedBy: null,
+                      timestamp: new Date(),
+                      note: 'Online payment captured via Razorpay webhook',
+                    },
+                  ],
+                ],
+              },
+            },
+          },
+        ],
+        { new: true }
+      );
+      if (updatedOrder) {
+        emitCommittedOrderLifecycle(updatedOrder, SOCKET_EVENTS.ORDER_STATUS);
+      }
     }
   } else if (eventType === 'payment.failed' && paymentEntity) {
-    const payment = await Payment.findOne({ providerOrderId: paymentEntity.order_id });
-    if (payment && payment.paymentStatus !== 'CAPTURED') {
-      payment.paymentStatus = 'FAILED';
-      payment.failureReason = paymentEntity.error_description || 'Payment failed';
-      payment.rawEvent = event;
-      await payment.save();
-
-      await Order.findByIdAndUpdate(payment.orderId, {
-        $set: { paymentStatus: PAYMENT_STATUS.FAILED },
-      });
+    const payment = await Payment.findOneAndUpdate(
+      { providerOrderId: paymentEntity.order_id, paymentStatus: { $ne: 'CAPTURED' } },
+      {
+        $set: {
+          paymentStatus: 'FAILED',
+          failureReason: paymentEntity.error_description || 'Payment failed',
+          rawEvent: event,
+        },
+      },
+      { new: true }
+    );
+    if (payment) {
+      const updatedOrder = await Order.findOneAndUpdate(
+        { _id: payment.orderId, paymentStatus: { $ne: PAYMENT_STATUS.PAID } },
+        [
+          {
+            $set: {
+              paymentStatus: PAYMENT_STATUS.FAILED,
+              statusHistory: {
+                $concatArrays: [
+                  '$statusHistory',
+                  [
+                    {
+                      status: '$orderStatus',
+                      updatedBy: null,
+                      timestamp: new Date(),
+                      note: `Online payment failed: ${paymentEntity.error_description || 'Gateway failure'}`,
+                    },
+                  ],
+                ],
+              },
+            },
+          },
+        ],
+        { new: true }
+      );
+      if (updatedOrder) {
+        emitCommittedOrderLifecycle(updatedOrder, SOCKET_EVENTS.ORDER_STATUS);
+      }
     }
   }
 
@@ -248,24 +364,74 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
 
 export const processRefund = asyncHandler(async (req, res) => {
   const { refundId, action, adminNote } = req.body;
-  const refund = await Refund.findById(refundId);
-  if (!refund) throw new ApiError(404, 'Refund request not found.');
+  const claimedRefund = await Refund.findOneAndUpdate(
+    { _id: refundId, status: 'PENDING' },
+    { $set: { status: 'APPROVED' } },
+    { new: true }
+  );
 
-  if (refund.status === 'PROCESSED' || refund.status === 'REJECTED') {
-    throw new ApiError(400, 'This refund has already been finalized.');
+  if (!claimedRefund) {
+    const existing = await Refund.findById(refundId);
+    if (!existing) throw new ApiError(404, 'Refund request not found.');
+    throw new ApiError(400, 'This refund has already been finalized or is being processed.');
   }
 
-  const order = await Order.findById(refund.orderId);
-  if (!order) throw new ApiError(404, 'Associated order not found.');
+  const restoreRefundPending = () =>
+    Refund.updateOne({ _id: claimedRefund._id, status: 'APPROVED' }, { $set: { status: 'PENDING' } }).catch(
+      () => {}
+    );
+
+  const order = await Order.findById(claimedRefund.orderId);
+  if (!order) {
+    await restoreRefundPending();
+    throw new ApiError(404, 'Associated order not found.');
+  }
 
   if (action === 'REJECT') {
-    refund.status = 'REJECTED';
-    refund.adminNote = adminNote;
-    refund.processedBy = req.user._id;
-    refund.processedAt = new Date();
-    await refund.save();
+    const { refund, updatedOrder } = await runWithOptionalTransaction(async (session) => {
+      const sessionOpts = session ? { session } : {};
+      const rejectedRefund = await Refund.findByIdAndUpdate(
+        claimedRefund._id,
+        {
+          $set: {
+            status: 'REJECTED',
+            adminNote,
+            processedBy: req.user._id,
+            processedAt: new Date(),
+          },
+        },
+        { new: true, ...sessionOpts }
+      );
 
+      let savedOrder = order;
+      if (order.paymentStatus === PAYMENT_STATUS.REFUND_PENDING) {
+        savedOrder = await Order.findByIdAndUpdate(
+          order._id,
+          {
+            $set: { paymentStatus: PAYMENT_STATUS.PAID },
+            $push: {
+              statusHistory: {
+                status: order.orderStatus,
+                updatedBy: req.user._id,
+                note: `Refund request rejected${adminNote ? `: ${adminNote}` : ''}`,
+              },
+            },
+          },
+          { new: true, ...sessionOpts }
+        );
+      }
+      return { refund: rejectedRefund, updatedOrder: savedOrder };
+    });
+
+    emitCommittedOrderLifecycle(updatedOrder, SOCKET_EVENTS.ORDER_STATUS);
     return sendSuccess(res, { message: 'Refund request rejected.', data: { refund } });
+  }
+
+  try {
+    assertValidOrderTransition(order.orderStatus, ORDER_STATUS.REFUNDED, 'refund');
+  } catch (err) {
+    await restoreRefundPending();
+    throw err;
   }
 
   // APPROVE_PROCESS
@@ -274,51 +440,93 @@ export const processRefund = asyncHandler(async (req, res) => {
     paymentStatus: 'CAPTURED',
   });
 
+  let providerRefundId = claimedRefund.providerRefundId || '';
   if (payment?.provider === 'RAZORPAY' && payment.providerPaymentId && isRazorpayConfigured()) {
-    const rzpRefund = await initiateRazorpayRefund({
-      providerPaymentId: payment.providerPaymentId,
-      amountInInr: refund.amount,
-      notes: { orderNumber: order.orderNumber, reason: refund.reason },
+    try {
+      const rzpRefund = await initiateRazorpayRefund({
+        providerPaymentId: payment.providerPaymentId,
+        amountInInr: claimedRefund.amount,
+        notes: { orderNumber: order.orderNumber, reason: claimedRefund.reason },
+      });
+      providerRefundId = rzpRefund.id;
+    } catch (err) {
+      await restoreRefundPending();
+      throw err;
+    }
+  }
+
+  let finalized;
+  try {
+    finalized = await runWithOptionalTransaction(async (session) => {
+      const sessionOpts = session ? { session } : {};
+      const processedRefund = await Refund.findByIdAndUpdate(
+        claimedRefund._id,
+        {
+          $set: {
+            status: 'PROCESSED',
+            providerRefundId,
+            adminNote,
+            processedBy: req.user._id,
+            processedAt: new Date(),
+          },
+        },
+        { new: true, ...sessionOpts }
+      );
+
+      if (payment) {
+        await Payment.findByIdAndUpdate(
+          payment._id,
+          { $set: { paymentStatus: 'REFUNDED' } },
+          sessionOpts
+        );
+      }
+
+      const refundedOrder = await Order.findByIdAndUpdate(
+        order._id,
+        {
+          $set: {
+            paymentStatus: PAYMENT_STATUS.REFUNDED,
+            orderStatus: ORDER_STATUS.REFUNDED,
+          },
+          $push: {
+            statusHistory: {
+              status: ORDER_STATUS.REFUNDED,
+              updatedBy: req.user._id,
+              note: adminNote || 'Refund processed',
+            },
+          },
+        },
+        { new: true, ...sessionOpts }
+      );
+
+      await Transaction.create(
+        [
+          {
+            orderId: order._id,
+            userId: order.customerId,
+            type: 'REFUND',
+            amount: -Math.abs(claimedRefund.amount),
+            status: 'COMPLETED',
+            description: `Refund processed for ${order.orderNumber}`,
+          },
+        ],
+        sessionOpts
+      );
+
+      return { refund: processedRefund, updatedOrder: refundedOrder };
     });
-    refund.providerRefundId = rzpRefund.id;
+  } catch (err) {
+    await restoreRefundPending();
+    throw err;
   }
-
-  refund.status = 'PROCESSED';
-  refund.adminNote = adminNote;
-  refund.processedBy = req.user._id;
-  refund.processedAt = new Date();
-  await refund.save();
-
-  if (payment) {
-    payment.paymentStatus = 'REFUNDED';
-    await payment.save();
-  }
-
-  order.paymentStatus = PAYMENT_STATUS.REFUNDED;
-  order.orderStatus = ORDER_STATUS.REFUNDED;
-  order.statusHistory.push({
-    status: ORDER_STATUS.REFUNDED,
-    updatedBy: req.user._id,
-    note: adminNote || 'Refund processed',
-  });
-  await order.save();
-
-  await Transaction.create({
-    orderId: order._id,
-    userId: order.customerId,
-    type: 'REFUND',
-    amount: -Math.abs(refund.amount),
-    status: 'COMPLETED',
-    description: `Refund processed for ${order.orderNumber}`,
-  });
 
   await createNotification({
-    userId: order.customerId,
+    userId: finalized.updatedOrder.customerId,
     title: 'Refund Processed',
-    message: `Your refund of ₹${refund.amount} for order ${order.orderNumber} has been processed.`,
+    message: `Your refund of ₹${finalized.refund.amount} for order ${finalized.updatedOrder.orderNumber} has been processed.`,
     category: 'REFUND_UPDATE',
-    relatedOrderId: order._id,
-    relatedUrl: `/account/orders/${order._id}`,
+    relatedOrderId: finalized.updatedOrder._id,
+    relatedUrl: `/account/orders/${finalized.updatedOrder._id}`,
   });
 
   await recordActivity({
@@ -326,13 +534,15 @@ export const processRefund = asyncHandler(async (req, res) => {
     actorRole: ROLES.ADMIN,
     action: 'REFUND_PROCESSED',
     targetType: 'Refund',
-    targetId: refund._id,
+    targetId: finalized.refund._id,
     req,
   });
 
+  emitCommittedOrderLifecycle(finalized.updatedOrder, SOCKET_EVENTS.ORDER_STATUS);
+
   return sendSuccess(res, {
     message: 'Refund processed successfully.',
-    data: { refund },
+    data: { refund: finalized.refund },
   });
 });
 

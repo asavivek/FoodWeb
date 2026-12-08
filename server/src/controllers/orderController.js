@@ -22,6 +22,12 @@ import {
 import { calculateCartTotals, resolveMenuItemSelections } from '../services/pricingService.js';
 import { createNotification } from '../services/notificationService.js';
 import { emitToOrder } from '../sockets/index.js';
+import { DeliveryAssignment } from '../models/DeliveryAssignment.js';
+import {
+  assertValidOrderTransition,
+  buildOrderEventPayload,
+  emitCommittedOrderLifecycle,
+} from '../services/orderLifecycleService.js';
 import { recordActivity } from '../services/activityLogService.js';
 import { runWithOptionalTransaction } from '../config/db.js';
 import { isRazorpayConfigured } from '../services/razorpayService.js';
@@ -347,12 +353,9 @@ export const createOrder = asyncHandler(async (req, res) => {
     }),
   ]);
 
-  emitToOrder(order, SOCKET_EVENTS.ORDER_PLACED, {
-    orderId: order._id,
-    orderNumber: order.orderNumber,
-    orderStatus: order.orderStatus,
-    total: order.total,
-  });
+  const createdPayload = buildOrderEventPayload(order, { total: order.total });
+  emitToOrder(order, SOCKET_EVENTS.ORDER_CREATED, createdPayload);
+  emitToOrder(order, SOCKET_EVENTS.ORDER_PLACED, createdPayload);
 
   await recordActivity({
     actorId: req.user._id,
@@ -454,6 +457,7 @@ export const cancelOrder = asyncHandler(async (req, res) => {
         `Order cannot be cancelled once it is ${existingOrder.orderStatus.replace(/_/g, ' ')}.`
       );
     }
+    assertValidOrderTransition(existingOrder.orderStatus, ORDER_STATUS.CANCELLED, 'customer');
 
     const needsRefund = existingOrder.paymentStatus === PAYMENT_STATUS.PAID;
     const updatedOrder = await Order.findOneAndUpdate(
@@ -483,6 +487,12 @@ export const cancelOrder = asyncHandler(async (req, res) => {
     if (!updatedOrder) {
       throw new ApiError(409, 'Order status changed concurrently. Please refresh and try again.');
     }
+
+    await DeliveryAssignment.updateMany(
+      { orderId: updatedOrder._id, assignmentStatus: { $in: ['OPEN', 'ACCEPTED'] } },
+      { $set: { assignmentStatus: 'CANCELLED', deliveryPartnerId: null } },
+      sessionOpts
+    );
 
     if (needsRefund) {
       const payment = await Payment.findOne(
@@ -521,11 +531,7 @@ export const cancelOrder = asyncHandler(async (req, res) => {
     });
   }
 
-  emitToOrder(order, SOCKET_EVENTS.ORDER_CANCELLED, {
-    orderId: order._id,
-    orderStatus: order.orderStatus,
-    reason,
-  });
+  emitCommittedOrderLifecycle(order, SOCKET_EVENTS.ORDER_CANCELLED, { reason });
 
   return sendSuccess(res, {
     message: 'Order cancelled successfully.',

@@ -1,14 +1,16 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
 import { RotateCw, ArrowRight } from 'lucide-react';
 import { api, getApiErrorMessage } from '../../services/api';
+import { markSocketEventProcessed, useSocket } from '../../hooks/useSocket';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { useCartStore } from '../../store/cartStore';
 
 export function OrdersPage() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const fetchCart = useCartStore((s) => s.fetchCart);
   const [page, setPage] = useState(1);
 
@@ -22,6 +24,44 @@ export function OrdersPage() {
 
   const orders = data?.data?.orders || [];
   const meta = data?.meta || { page: 1, totalPages: 1 };
+
+  const socket = useSocket();
+
+  useEffect(() => {
+    if (!socket) return;
+
+    const refreshList = (payload) => {
+      if (
+        payload &&
+        !markSocketEventProcessed(
+          payload,
+          `orders:${payload?.orderId || ''}:${payload?.orderStatus || ''}:${payload?.statusVersion || ''}`
+        )
+      ) {
+        return;
+      }
+      queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+    };
+
+    const handleReconnect = () => queryClient.invalidateQueries({ queryKey: ['my-orders'] });
+    const events = [
+      'order:created',
+      'order:accepted',
+      'order:rejected',
+      'order:status',
+      'order:cancelled',
+      'delivery:completed',
+    ];
+    events.forEach((ev) => socket.on(ev, refreshList));
+    socket.on('connect', handleReconnect);
+    socket.io?.on?.('reconnect', handleReconnect);
+
+    return () => {
+      events.forEach((ev) => socket.off(ev, refreshList));
+      socket.off('connect', handleReconnect);
+      socket.io?.off?.('reconnect', handleReconnect);
+    };
+  }, [queryClient, socket]);
 
   const reorderMutation = useMutation({
     mutationFn: (id) => api.post(`/orders/${id}/reorder`),

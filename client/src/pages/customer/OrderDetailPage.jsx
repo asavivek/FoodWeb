@@ -4,7 +4,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
 import { CheckCircle2, Phone, Star, XCircle } from 'lucide-react';
 import { api, getApiErrorMessage } from '../../services/api';
-import { getSocket } from '../../hooks/useSocket';
+import {
+  isFreshOrderEvent,
+  markSocketEventProcessed,
+  useSocket,
+} from '../../hooks/useSocket';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { DeliveryTrackingMap } from '../../components/common/DeliveryTrackingMap';
 
@@ -41,13 +45,40 @@ export function OrderDetailPage() {
     }
   }, [order]);
 
+  const socket = useSocket();
+
   useEffect(() => {
-    const socket = getSocket();
     if (!socket || !id) return;
 
-    socket.emit('order:join', id);
+    let mounted = true;
+    const joinOrderRoom = () => {
+      socket.emit('order:join', id);
+    };
 
-    const refreshOrder = () => {
+    if (socket.connected) {
+      joinOrderRoom();
+    } else {
+      joinOrderRoom();
+    }
+
+    const handleReconnect = () => {
+      if (!mounted) return;
+      joinOrderRoom();
+      queryClient.invalidateQueries({ queryKey: ['order-detail', id] });
+    };
+
+    const refreshOrder = (payload) => {
+      if (payload?.orderId && payload.orderId !== id) return;
+      if (
+        !markSocketEventProcessed(
+          payload,
+          `order-detail:${id}:${payload?.orderStatus || ''}:${payload?.statusVersion || ''}`
+        )
+      ) {
+        return;
+      }
+      const current = queryClient.getQueryData(['order-detail', id]);
+      if (!isFreshOrderEvent(current, payload)) return;
       queryClient.invalidateQueries({ queryKey: ['order-detail', id] });
     };
 
@@ -58,6 +89,7 @@ export function OrderDetailPage() {
     };
 
     const events = [
+      'order:status',
       'order:accepted',
       'order:rejected',
       'order:preparing',
@@ -66,17 +98,23 @@ export function OrderDetailPage() {
       'delivery:pickedup',
       'delivery:outfordelivery',
       'delivery:delivered',
+      'delivery:completed',
       'order:cancelled',
     ];
     events.forEach((ev) => socket.on(ev, refreshOrder));
     socket.on('delivery:location', handleLocation);
+    socket.on('connect', handleReconnect);
+    socket.io?.on?.('reconnect', handleReconnect);
 
     return () => {
+      mounted = false;
       socket.emit('order:leave', id);
       events.forEach((ev) => socket.off(ev, refreshOrder));
       socket.off('delivery:location', handleLocation);
+      socket.off('connect', handleReconnect);
+      socket.io?.off?.('reconnect', handleReconnect);
     };
-  }, [id, queryClient]);
+  }, [id, queryClient, socket]);
 
   const cancelMutation = useMutation({
     mutationFn: () => api.patch(`/orders/${id}/cancel`, { reason: cancelReason }),
@@ -112,9 +150,13 @@ export function OrderDetailPage() {
 
   const currentStepIndex = LIFECYCLE_STEPS.findIndex((s) => s.key === order.orderStatus);
   const canCancel = ['ORDER_PLACED', 'RESTAURANT_ACCEPTED'].includes(order.orderStatus);
-  const isTerminalNegative = ['CANCELLED', 'RESTAURANT_REJECTED', 'REFUND_PENDING', 'REFUNDED'].includes(
-    order.orderStatus
-  );
+  const isTerminalNegative = [
+    'CANCELLED',
+    'RESTAURANT_REJECTED',
+    'DELIVERY_FAILED',
+    'REFUND_PENDING',
+    'REFUNDED',
+  ].includes(order.orderStatus);
 
   return (
     <div className="space-y-6">

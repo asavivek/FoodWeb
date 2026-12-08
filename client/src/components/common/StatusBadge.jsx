@@ -21,6 +21,7 @@ const STATUS_STYLES = {
   REJECTED: 'bg-red-50 text-red-700 border-red-200',
   SUSPENDED: 'bg-red-50 text-red-700 border-red-200',
   CANCELLED: 'bg-red-50 text-red-700 border-red-200',
+  DELIVERY_FAILED: 'bg-red-50 text-red-700 border-red-200',
   RESTAURANT_REJECTED: 'bg-red-50 text-red-700 border-red-200',
   FAILED: 'bg-red-50 text-red-700 border-red-200',
   REFUNDED: 'bg-stone-100 text-stone-700 border-stone-200',

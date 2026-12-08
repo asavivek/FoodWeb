@@ -2,6 +2,8 @@ import express from 'express';
 import {
   acceptAssignment,
   declineAssignment,
+  failDelivery,
+  failDeliverySchema,
   getAssignments,
   getDeliveryEarnings,
   getDeliveryHistory,
@@ -53,6 +55,11 @@ router.post(
   '/orders/:id/issue',
   validateRequest({ body: reportDeliveryIssueSchema }),
   reportDeliveryIssue
+);
+router.post(
+  '/orders/:id/fail',
+  validateRequest({ body: failDeliverySchema }),
+  failDelivery
 );
 router.get('/history', getDeliveryHistory);
 router.get('/earnings', getDeliveryEarnings);

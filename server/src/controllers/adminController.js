@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { ActivityLog } from '../models/ActivityLog.js';
 import { Coupon } from '../models/Coupon.js';
+import { DeliveryAssignment } from '../models/DeliveryAssignment.js';
 import { Order } from '../models/Order.js';
 import { Payment } from '../models/Payment.js';
 import { PlatformSettings } from '../models/PlatformSettings.js';
@@ -13,10 +14,32 @@ import { User } from '../models/User.js';
 import { ApiError } from '../utils/ApiError.js';
 import { sendSuccess } from '../utils/ApiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
-import { ACCOUNT_STATUS, APPROVAL_STATUS, ORDER_STATUS, ROLES } from '../utils/constants.js';
+import {
+  ACCOUNT_STATUS,
+  APPROVAL_STATUS,
+  ORDER_STATUS,
+  PAYMENT_STATUS,
+  ROLES,
+  SOCKET_EVENTS,
+} from '../utils/constants.js';
 import { recordActivity } from '../services/activityLogService.js';
 import { createNotification } from '../services/notificationService.js';
 import { getPlatformSettings } from '../services/pricingService.js';
+import { runWithOptionalTransaction } from '../config/db.js';
+import { disconnectUserSockets, syncDeliveryPartnerRoom } from '../sockets/index.js';
+import {
+  assertValidOrderTransition,
+  emitCommittedOrderLifecycle,
+} from '../services/orderLifecycleService.js';
+
+export const updateAdminOrderStatusSchema = z.object({
+  status: z.enum([
+    ORDER_STATUS.CANCELLED,
+    ORDER_STATUS.DELIVERY_FAILED,
+    ORDER_STATUS.REFUND_PENDING,
+  ]),
+  reason: z.string().trim().min(3, 'Reason is required').max(300),
+});
 
 export const couponSchema = z.object({
   code: z.string().trim().min(2).max(30).toUpperCase(),
@@ -231,6 +254,10 @@ export const updateUserStatus = asyncHandler(async (req, res) => {
   );
   if (!user) throw new ApiError(404, 'User not found.');
 
+  if (accountStatus === ACCOUNT_STATUS.SUSPENDED) {
+    disconnectUserSockets(user._id);
+  }
+
   await recordActivity({
     actorId: req.user._id,
     actorRole: ROLES.ADMIN,
@@ -310,6 +337,8 @@ export const suspendRestaurant = asyncHandler(async (req, res) => {
   );
   if (!restaurant) throw new ApiError(404, 'Restaurant not found.');
 
+  disconnectUserSockets(restaurant.ownerId);
+
   await recordActivity({
     actorId: req.user._id,
     actorRole: ROLES.ADMIN,
@@ -350,6 +379,11 @@ export const updateDeliveryPartnerApproval = asyncHandler(async (req, res) => {
   );
   if (!partner) throw new ApiError(404, 'Delivery partner not found.');
 
+  await syncDeliveryPartnerRoom(partner._id, status);
+  if (status === APPROVAL_STATUS.SUSPENDED) {
+    disconnectUserSockets(partner._id);
+  }
+
   await createNotification({
     userId: partner._id,
     title: `Delivery Partner Status: ${status}`,
@@ -386,6 +420,121 @@ export const listAdminOrders = asyncHandler(async (req, res) => {
     .sort({ createdAt: -1 })
     .limit(100);
   return sendSuccess(res, { message: 'Orders fetched.', data: { orders } });
+});
+
+export const updateAdminOrderStatus = asyncHandler(async (req, res) => {
+  const { status, reason } = req.body;
+  let createdRefund = null;
+
+  const order = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const existing = await Order.findById(req.params.id, null, sessionOpts);
+    if (!existing) throw new ApiError(404, 'Order not found.');
+
+    assertValidOrderTransition(existing.orderStatus, status, 'admin');
+
+    const shouldCreateRefund =
+      [ORDER_STATUS.CANCELLED, ORDER_STATUS.DELIVERY_FAILED, ORDER_STATUS.REFUND_PENDING].includes(
+        status
+      ) && existing.paymentStatus === PAYMENT_STATUS.PAID;
+
+    const updatedOrder = await Order.findOneAndUpdate(
+      { _id: existing._id, orderStatus: existing.orderStatus },
+      {
+        $set: {
+          orderStatus: status,
+          cancellationReason: reason,
+          cancelledBy: req.user._id,
+          ...(shouldCreateRefund ? { paymentStatus: PAYMENT_STATUS.REFUND_PENDING } : {}),
+        },
+        $push: {
+          statusHistory: {
+            status,
+            updatedBy: req.user._id,
+            note: `Admin update: ${reason}`,
+          },
+        },
+      },
+      { new: true, ...sessionOpts }
+    );
+
+    if (!updatedOrder) {
+      throw new ApiError(409, 'Order status changed concurrently. Please refresh and try again.');
+    }
+
+    if ([ORDER_STATUS.CANCELLED, ORDER_STATUS.DELIVERY_FAILED].includes(status)) {
+      await DeliveryAssignment.updateMany(
+        {
+          orderId: updatedOrder._id,
+          assignmentStatus: { $in: ['OPEN', 'ACCEPTED', 'PICKED_UP', 'OUT_FOR_DELIVERY'] },
+        },
+        {
+          $set: {
+            assignmentStatus: status === ORDER_STATUS.DELIVERY_FAILED ? 'FAILED' : 'CANCELLED',
+            deliveryPartnerId: null,
+          },
+        },
+        sessionOpts
+      );
+    }
+
+    if (shouldCreateRefund) {
+      const existingRefund = await Refund.findOne({ orderId: updatedOrder._id }, null, sessionOpts);
+      if (!existingRefund) {
+        const payment = await Payment.findOne(
+          { orderId: updatedOrder._id, paymentStatus: 'CAPTURED' },
+          null,
+          sessionOpts
+        );
+        const [refundDoc] = await Refund.create(
+          [
+            {
+              orderId: updatedOrder._id,
+              paymentId: payment?._id || null,
+              customerId: updatedOrder.customerId,
+              amount: updatedOrder.total,
+              reason: `Admin ${status.toLowerCase()}: ${reason}`,
+              status: 'PENDING',
+            },
+          ],
+          sessionOpts
+        );
+        createdRefund = refundDoc;
+      }
+    }
+
+    return updatedOrder;
+  });
+
+  await createNotification({
+    userId: order.customerId,
+    title: 'Order Status Updated',
+    message: `Order ${order.orderNumber} updated to ${status.replace(/_/g, ' ')}: ${reason}`,
+    category: 'SYSTEM',
+    relatedOrderId: order._id,
+    relatedUrl: `/account/orders/${order._id}`,
+  });
+
+  await recordActivity({
+    actorId: req.user._id,
+    actorRole: ROLES.ADMIN,
+    action: `ADMIN_ORDER_${status}`,
+    targetType: 'Order',
+    targetId: order._id,
+    metadata: { reason, orderNumber: order.orderNumber },
+    req,
+  });
+
+  emitCommittedOrderLifecycle(
+    order,
+    status === ORDER_STATUS.CANCELLED ? SOCKET_EVENTS.ORDER_CANCELLED : SOCKET_EVENTS.ORDER_STATUS,
+    { reason }
+  );
+
+  return sendSuccess(res, {
+    message: `Order updated to ${status.replace(/_/g, ' ')}.`,
+    data: { order, refund: createdRefund },
+  });
 });
 
 export const listAdminPayments = asyncHandler(async (req, res) => {

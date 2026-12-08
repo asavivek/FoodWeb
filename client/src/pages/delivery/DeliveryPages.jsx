@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { api, getApiErrorMessage } from '../../services/api';
 import { useAuthStore } from '../../store/authStore';
-import { getSocket } from '../../hooks/useSocket';
+import { markSocketEventProcessed, useSocket } from '../../hooks/useSocket';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { ImageUploader } from '../../components/common/ImageUploader';
 
@@ -144,16 +144,49 @@ export function DeliveryAssignmentsPage() {
     retry: false,
   });
 
+  const socket = useSocket();
+
   useEffect(() => {
-    const socket = getSocket();
     if (!socket || !approved) return;
-    const onAssigned = () => {
+    const onAssigned = (payload) => {
+      if (
+        !markSocketEventProcessed(
+          payload,
+          `delivery-offer:${payload?.assignmentId || payload?.orderId || ''}`
+        )
+      ) {
+        return;
+      }
       toast('New delivery assignment available!', { icon: '🛵' });
       queryClient.invalidateQueries({ queryKey: ['delivery-assignments'] });
     };
+    const onStatusChange = (payload) => {
+      if (
+        payload &&
+        !markSocketEventProcessed(
+          payload,
+          `delivery-queue:${payload?.orderId || ''}:${payload?.orderStatus || ''}:${payload?.statusVersion || ''}`
+        )
+      ) {
+        return;
+      }
+      queryClient.invalidateQueries({ queryKey: ['delivery-assignments'] });
+    };
+    const onReconnect = () => queryClient.invalidateQueries({ queryKey: ['delivery-assignments'] });
+
     socket.on('delivery:assigned', onAssigned);
-    return () => socket.off('delivery:assigned', onAssigned);
-  }, [queryClient, approved]);
+    socket.on('order:cancelled', onStatusChange);
+    socket.on('order:status', onStatusChange);
+    socket.on('connect', onReconnect);
+    socket.io?.on?.('reconnect', onReconnect);
+    return () => {
+      socket.off('delivery:assigned', onAssigned);
+      socket.off('order:cancelled', onStatusChange);
+      socket.off('order:status', onStatusChange);
+      socket.off('connect', onReconnect);
+      socket.io?.off?.('reconnect', onReconnect);
+    };
+  }, [queryClient, approved, socket]);
 
   const goOnlineMutation = useMutation({
     mutationFn: () => api.patch('/delivery/availability', { isOnline: true }),
@@ -300,13 +333,48 @@ export function DeliveryActiveOrderPage() {
     retry: false,
   });
 
+  const activeOrderId = data?.activeAssignment?.orderId?._id || null;
+
+  const socket = useSocket();
+
   useEffect(() => {
-    const socket = getSocket();
     if (!socket || !approved) return;
-    const refresh = () => queryClient.invalidateQueries({ queryKey: ['delivery-assignments'] });
-    socket.on('order:cancelled', refresh);
-    return () => socket.off('order:cancelled', refresh);
-  }, [queryClient, approved]);
+
+    const joinActive = () => {
+      if (activeOrderId) {
+        socket.emit('order:join', activeOrderId);
+      }
+    };
+    joinActive();
+
+    const refresh = (payload) => {
+      if (
+        payload &&
+        !markSocketEventProcessed(
+          payload,
+          `delivery-active:${payload?.orderId || ''}:${payload?.orderStatus || ''}:${payload?.statusVersion || ''}`
+        )
+      ) {
+        return;
+      }
+      queryClient.invalidateQueries({ queryKey: ['delivery-assignments'] });
+    };
+    const onReconnect = () => {
+      joinActive();
+      queryClient.invalidateQueries({ queryKey: ['delivery-assignments'] });
+    };
+
+    const events = ['order:cancelled', 'order:status', 'delivery:completed'];
+    events.forEach((ev) => socket.on(ev, refresh));
+    socket.on('connect', onReconnect);
+    socket.io?.on?.('reconnect', onReconnect);
+    return () => {
+      if (activeOrderId) socket.emit('order:leave', activeOrderId);
+      events.forEach((ev) => socket.off(ev, refresh));
+      socket.off('connect', onReconnect);
+      socket.io?.off?.('reconnect', onReconnect);
+    };
+  }, [queryClient, approved, activeOrderId, socket]);
 
   const statusMutation = useMutation({
     mutationFn: ({ orderId, status }) =>
@@ -333,6 +401,17 @@ export function DeliveryActiveOrderPage() {
       toast.success(res.data.message);
       setShowIssueModal(false);
       setIssueReason('');
+    },
+    onError: (err) => toast.error(getApiErrorMessage(err)),
+  });
+
+  const failMutation = useMutation({
+    mutationFn: ({ orderId, reason }) => api.post(`/delivery/orders/${orderId}/fail`, { reason }),
+    onSuccess: (res) => {
+      toast.success(res.data.message);
+      setShowIssueModal(false);
+      setIssueReason('');
+      queryClient.invalidateQueries({ queryKey: ['delivery-assignments'] });
     },
     onError: (err) => toast.error(getApiErrorMessage(err)),
   });
@@ -523,7 +602,7 @@ export function DeliveryActiveOrderPage() {
               placeholder="Describe the issue (min 5 characters)..."
               className="input-field mt-3"
             />
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setShowIssueModal(false)}
@@ -533,11 +612,23 @@ export function DeliveryActiveOrderPage() {
               </button>
               <button
                 type="button"
-                disabled={issueReason.trim().length < 5 || issueMutation.isPending}
+                disabled={
+                  issueReason.trim().length < 5 || issueMutation.isPending || failMutation.isPending
+                }
                 onClick={() => issueMutation.mutate({ orderId: order._id, reason: issueReason })}
                 className="btn-primary"
               >
                 Send Alert
+              </button>
+              <button
+                type="button"
+                disabled={
+                  issueReason.trim().length < 5 || issueMutation.isPending || failMutation.isPending
+                }
+                onClick={() => failMutation.mutate({ orderId: order._id, reason: issueReason })}
+                className="btn-primary bg-danger hover:bg-red-700"
+              >
+                Mark Delivery Failed
               </button>
             </div>
           </div>

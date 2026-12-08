@@ -1,10 +1,12 @@
+import crypto from 'crypto';
+import mongoose from 'mongoose';
 import { Server } from 'socket.io';
 import { env } from '../config/env.js';
 import { verifyAccessToken } from '../utils/jwt.js';
 import { User } from '../models/User.js';
 import { Restaurant } from '../models/Restaurant.js';
 import { Order } from '../models/Order.js';
-import { ROLES } from '../utils/constants.js';
+import { ACCOUNT_STATUS, APPROVAL_STATUS, ROLES } from '../utils/constants.js';
 
 let ioInstance = null;
 
@@ -53,6 +55,12 @@ export function initSocketServer(httpServer) {
       if (!user) {
         return next(new Error('Invalid socket user'));
       }
+      if (user.accountStatus === ACCOUNT_STATUS.SUSPENDED) {
+        return next(new Error('Suspended account cannot connect to socket'));
+      }
+      if (decoded.role && decoded.role !== user.role) {
+        return next(new Error('Socket session role mismatch'));
+      }
 
       socket.user = user;
       next();
@@ -63,46 +71,95 @@ export function initSocketServer(httpServer) {
 
   ioInstance.on('connection', async (socket) => {
     const user = socket.user;
-    // Join personal user room and role room
-    socket.join(`user:${user._id.toString()}`);
+    const uid = user._id.toString();
+
+    socket.join(`user:${uid}`);
     socket.join(`role:${user.role}`);
 
+    if (
+      user.role === ROLES.DELIVERY &&
+      user.deliveryProfile?.approvalStatus === APPROVAL_STATUS.APPROVED
+    ) {
+      socket.join('delivery:approved');
+    }
+
     if (user.role === ROLES.RESTAURANT) {
-      const restaurant = await Restaurant.findOne({ ownerId: user._id }).select('_id');
-      if (restaurant) {
+      const restaurant = await Restaurant.findOne({ ownerId: user._id }).select(
+        '_id approvalStatus'
+      );
+      if (
+        restaurant &&
+        ![APPROVAL_STATUS.SUSPENDED, APPROVAL_STATUS.REJECTED].includes(restaurant.approvalStatus)
+      ) {
         socket.join(`restaurant:${restaurant._id.toString()}`);
       }
     }
 
     // Authorized order room subscription
-    socket.on('order:join', async (orderId) => {
+    socket.on('order:join', async (orderId, ack) => {
       try {
-        if (!orderId) return;
-        const order = await Order.findById(orderId);
-        if (!order) return;
-
-        const uid = user._id.toString();
-        let authorized = user.role === ROLES.ADMIN;
-
-        if (order.customerId.toString() === uid) authorized = true;
-        if (order.deliveryPartnerId && order.deliveryPartnerId.toString() === uid) {
-          authorized = true;
+        if (typeof orderId !== 'string' || !mongoose.Types.ObjectId.isValid(orderId)) {
+          if (typeof ack === 'function') ack({ ok: false, error: 'Invalid order ID' });
+          return;
         }
-        if (user.role === ROLES.RESTAURANT) {
-          const rest = await Restaurant.findOne({ _id: order.restaurantId, ownerId: user._id });
+
+        const order = await Order.findById(orderId).select(
+          '_id customerId restaurantId deliveryPartnerId orderStatus'
+        );
+        if (!order) {
+          if (typeof ack === 'function') ack({ ok: false, error: 'Order not found' });
+          return;
+        }
+
+        // Re-fetch current user role/approval state so room authorization reflects latest DB state
+        const freshUser = await User.findById(user._id).select(
+          'role accountStatus deliveryProfile.approvalStatus'
+        );
+        if (!freshUser || freshUser.accountStatus === ACCOUNT_STATUS.SUSPENDED) {
+          if (typeof ack === 'function') ack({ ok: false, error: 'Unauthorized' });
+          return;
+        }
+
+        let authorized = freshUser.role === ROLES.ADMIN;
+
+        if (freshUser.role === ROLES.CUSTOMER && order.customerId?.toString() === uid) {
+          authorized = true;
+        } else if (
+          freshUser.role === ROLES.DELIVERY &&
+          freshUser.deliveryProfile?.approvalStatus === APPROVAL_STATUS.APPROVED &&
+          order.deliveryPartnerId?.toString() === uid
+        ) {
+          authorized = true;
+        } else if (freshUser.role === ROLES.RESTAURANT) {
+          const rest = await Restaurant.findOne({
+            _id: order.restaurantId,
+            ownerId: user._id,
+          }).select('_id');
           if (rest) authorized = true;
         }
 
-        if (authorized) {
-          socket.join(`order:${order._id.toString()}`);
+        if (!authorized) {
+          socket.emit('order:error', {
+            orderId,
+            message: 'You are not authorized to subscribe to this order.',
+          });
+          if (typeof ack === 'function') ack({ ok: false, error: 'Forbidden' });
+          return;
+        }
+
+        await socket.join(`order:${order._id.toString()}`);
+        if (typeof ack === 'function') {
+          ack({ ok: true, orderId: order._id.toString(), orderStatus: order.orderStatus });
         }
       } catch {
-        // Ignore invalid room join
+        if (typeof ack === 'function') ack({ ok: false, error: 'Failed to join order room' });
       }
     });
 
     socket.on('order:leave', (orderId) => {
-      if (orderId) socket.leave(`order:${orderId}`);
+      if (typeof orderId === 'string' && orderId.trim()) {
+        socket.leave(`order:${orderId.trim()}`);
+      }
     });
   });
 
@@ -113,15 +170,68 @@ export function getIO() {
   return ioInstance;
 }
 
-export function emitToOrder(order, event, payload) {
-  if (!ioInstance || !order) return;
-  ioInstance.to(`order:${order._id.toString()}`).emit(event, payload);
-  ioInstance.to(`user:${order.customerId.toString()}`).emit(event, payload);
-  ioInstance.to(`restaurant:${order.restaurantId.toString()}`).emit(event, payload);
-  if (order.deliveryPartnerId) {
-    ioInstance.to(`user:${order.deliveryPartnerId.toString()}`).emit(event, payload);
+export function evictUserFromOrderRoom(userId, orderId) {
+  if (!ioInstance || !userId || !orderId) return;
+  ioInstance.in(`user:${userId.toString()}`).socketsLeave(`order:${orderId.toString()}`);
+}
+
+export async function syncDeliveryPartnerRoom(userId, approvalStatus) {
+  if (!ioInstance || !userId) return;
+  const userRoom = `user:${userId.toString()}`;
+  if (approvalStatus === APPROVAL_STATUS.APPROVED) {
+    ioInstance.in(userRoom).socketsJoin('delivery:approved');
+  } else {
+    ioInstance.in(userRoom).socketsLeave('delivery:approved');
   }
-  ioInstance.to(`role:${ROLES.ADMIN}`).emit(event, payload);
+}
+
+export function disconnectUserSockets(userId) {
+  if (!ioInstance || !userId) return;
+  ioInstance.in(`user:${userId.toString()}`).disconnectSockets(true);
+}
+
+/**
+ * Emits an order event cleanly across authorized rooms using chained targeting
+ * so sockets present in multiple rooms (e.g. user + order) receive it exactly once.
+ */
+export function emitToOrder(order, event, payload, options = {}) {
+  if (!ioInstance || !order) return;
+  const includeAdmin = options.includeAdmin !== false;
+  const orderId = order._id.toString();
+
+  let target = ioInstance.to(`order:${orderId}`);
+  if (order.customerId) {
+    target = target.to(`user:${order.customerId.toString()}`);
+  }
+  if (order.restaurantId) {
+    target = target.to(`restaurant:${order.restaurantId.toString()}`);
+  }
+  if (order.deliveryPartnerId) {
+    target = target.to(`user:${order.deliveryPartnerId.toString()}`);
+  }
+  if (includeAdmin) {
+    target = target.to(`role:${ROLES.ADMIN}`);
+  }
+
+  target.emit(event, payload);
+}
+
+/**
+ * Broadcasts an open delivery assignment only to approved delivery partners
+ * who have not declined or released the assignment.
+ */
+export function emitDeliveryAssignmentOffer(assignment, event, payload = {}) {
+  if (!ioInstance) return;
+  const enrichedPayload = {
+    eventId: payload.eventId || crypto.randomUUID(),
+    ...payload,
+  };
+  const declinedSet = new Set((assignment?.declinedBy || []).map((id) => id.toString()));
+  let target = ioInstance.to('delivery:approved');
+  if (declinedSet.size > 0) {
+    target = target.except(Array.from(declinedSet).map((id) => `user:${id}`));
+  }
+  target.emit(event, enrichedPayload);
 }
 
 export function emitToUser(userId, event, payload) {

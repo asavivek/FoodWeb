@@ -44,6 +44,7 @@ const deliveryAssignmentSchema = new mongoose.Schema(
         'PICKED_UP',
         'OUT_FOR_DELIVERY',
         'DELIVERED',
+        'FAILED',
         'CANCELLED',
       ],
       default: 'OPEN',

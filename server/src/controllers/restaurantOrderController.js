@@ -10,14 +10,15 @@ import { asyncHandler } from '../utils/asyncHandler.js';
 import {
   APPROVAL_STATUS,
   ORDER_STATUS,
+  PAYMENT_METHOD,
   PAYMENT_STATUS,
-  ROLES,
   SOCKET_EVENTS,
 } from '../utils/constants.js';
 import { createNotification } from '../services/notificationService.js';
-import { emitToOrder, emitToRole } from '../sockets/index.js';
+import { emitDeliveryAssignmentOffer } from '../sockets/index.js';
 import { getPlatformSettings } from '../services/pricingService.js';
 import { runWithOptionalTransaction } from '../config/db.js';
+import { assertValidOrderTransition, emitCommittedOrderLifecycle } from '../services/orderLifecycleService.js';
 
 export const rejectOrderSchema = z.object({
   reason: z.string().trim().min(3, 'Rejection reason is required').max(300),
@@ -78,33 +79,53 @@ export const listRestaurantOrders = asyncHandler(async (req, res) => {
 
 export const acceptOrder = asyncHandler(async (req, res) => {
   const restaurant = await getOwnedApprovedRestaurant(req.user._id);
-  const order = await Order.findOneAndUpdate(
-    {
-      _id: req.params.id,
-      restaurantId: restaurant._id,
-      orderStatus: ORDER_STATUS.ORDER_PLACED,
-    },
-    {
-      $set: { orderStatus: ORDER_STATUS.RESTAURANT_ACCEPTED },
-      $push: {
-        statusHistory: {
-          status: ORDER_STATUS.RESTAURANT_ACCEPTED,
-          updatedBy: req.user._id,
-          note: 'Order accepted by restaurant',
+  const order = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const existing = await Order.findOne(
+      { _id: req.params.id, restaurantId: restaurant._id },
+      null,
+      sessionOpts
+    );
+    if (!existing) throw new ApiError(404, 'Order not found.');
+
+    assertValidOrderTransition(
+      existing.orderStatus,
+      ORDER_STATUS.RESTAURANT_ACCEPTED,
+      'restaurant'
+    );
+
+    if (
+      existing.paymentMethod === PAYMENT_METHOD.RAZORPAY &&
+      existing.paymentStatus === PAYMENT_STATUS.FAILED
+    ) {
+      throw new ApiError(400, 'Cannot accept an order whose online payment failed.');
+    }
+
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: existing._id,
+        restaurantId: restaurant._id,
+        orderStatus: ORDER_STATUS.ORDER_PLACED,
+      },
+      {
+        $set: { orderStatus: ORDER_STATUS.RESTAURANT_ACCEPTED },
+        $push: {
+          statusHistory: {
+            status: ORDER_STATUS.RESTAURANT_ACCEPTED,
+            updatedBy: req.user._id,
+            note: 'Order accepted by restaurant',
+          },
         },
       },
-    },
-    { new: true }
-  );
-
-  if (!order) {
-    const existing = await Order.findOne({ _id: req.params.id, restaurantId: restaurant._id });
-    if (!existing) throw new ApiError(404, 'Order not found.');
-    throw new ApiError(
-      400,
-      `Cannot accept order in ${existing.orderStatus.replace(/_/g, ' ')} status.`
+      { new: true, ...sessionOpts }
     );
-  }
+
+    if (!updatedOrder) {
+      throw new ApiError(409, 'Order status changed concurrently. Please refresh and try again.');
+    }
+
+    return updatedOrder;
+  });
 
   await createNotification({
     userId: order.customerId,
@@ -115,10 +136,7 @@ export const acceptOrder = asyncHandler(async (req, res) => {
     relatedUrl: `/account/orders/${order._id}`,
   });
 
-  emitToOrder(order, SOCKET_EVENTS.ORDER_ACCEPTED, {
-    orderId: order._id,
-    orderStatus: order.orderStatus,
-  });
+  emitCommittedOrderLifecycle(order, SOCKET_EVENTS.ORDER_ACCEPTED);
 
   return sendSuccess(res, {
     message: 'Order accepted.',
@@ -137,12 +155,11 @@ export const rejectOrder = asyncHandler(async (req, res) => {
     );
     if (!existing) throw new ApiError(404, 'Order not found.');
 
-    if (existing.orderStatus !== ORDER_STATUS.ORDER_PLACED) {
-      throw new ApiError(
-        400,
-        `Cannot reject order in ${existing.orderStatus.replace(/_/g, ' ')} status.`
-      );
-    }
+    assertValidOrderTransition(
+      existing.orderStatus,
+      ORDER_STATUS.RESTAURANT_REJECTED,
+      'restaurant'
+    );
 
     const needsRefund = existing.paymentStatus === PAYMENT_STATUS.PAID;
     const updatedOrder = await Order.findOneAndUpdate(
@@ -205,9 +222,7 @@ export const rejectOrder = asyncHandler(async (req, res) => {
     relatedUrl: `/account/orders/${order._id}`,
   });
 
-  emitToOrder(order, SOCKET_EVENTS.ORDER_REJECTED, {
-    orderId: order._id,
-    orderStatus: order.orderStatus,
+  emitCommittedOrderLifecycle(order, SOCKET_EVENTS.ORDER_REJECTED, {
     reason: req.body.reason,
   });
 
@@ -239,7 +254,11 @@ export const updateRestaurantOrderStatus = asyncHandler(async (req, res) => {
     );
     if (!existing) throw new ApiError(404, 'Order not found.');
 
-    if (!expectedPrevStatus || existing.orderStatus !== expectedPrevStatus) {
+    if (!expectedPrevStatus) {
+      throw new ApiError(400, `Invalid restaurant order status ${status}.`);
+    }
+    assertValidOrderTransition(existing.orderStatus, status, 'restaurant');
+    if (existing.orderStatus !== expectedPrevStatus) {
       throw new ApiError(
         400,
         `Invalid status transition from ${existing.orderStatus} to ${status} for restaurant.`
@@ -302,17 +321,14 @@ export const updateRestaurantOrderStatus = asyncHandler(async (req, res) => {
       relatedOrderId: order._id,
       relatedUrl: `/account/orders/${order._id}`,
     });
-    emitToOrder(order, SOCKET_EVENTS.ORDER_PREPARING, {
-      orderId: order._id,
-      orderStatus: order.orderStatus,
-    });
+    emitCommittedOrderLifecycle(order, SOCKET_EVENTS.ORDER_PREPARING);
   }
 
   if (status === ORDER_STATUS.READY_FOR_PICKUP) {
     if (createdAssignment) {
-      emitToRole(ROLES.DELIVERY, SOCKET_EVENTS.DELIVERY_ASSIGNED, {
-        assignmentId: createdAssignment._id,
-        orderId: order._id,
+      emitDeliveryAssignmentOffer(createdAssignment, SOCKET_EVENTS.DELIVERY_ASSIGNED, {
+        assignmentId: createdAssignment._id.toString(),
+        orderId: order._id.toString(),
         orderNumber: order.orderNumber,
         restaurantName: restaurant.restaurantName,
         city: restaurant.address.city,
@@ -320,10 +336,7 @@ export const updateRestaurantOrderStatus = asyncHandler(async (req, res) => {
       });
     }
 
-    emitToOrder(order, SOCKET_EVENTS.ORDER_READY, {
-      orderId: order._id,
-      orderStatus: order.orderStatus,
-    });
+    emitCommittedOrderLifecycle(order, SOCKET_EVENTS.ORDER_READY);
   }
 
   return sendSuccess(res, {

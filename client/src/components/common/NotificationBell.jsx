@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bell, CheckCheck } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { api } from '../../services/api';
-import { getSocket } from '../../hooks/useSocket';
+import { useSocket } from '../../hooks/useSocket';
 import { useAuthStore } from '../../store/authStore';
 
 export function NotificationBell() {
@@ -22,8 +22,9 @@ export function NotificationBell() {
     },
   });
 
+  const socket = useSocket();
+
   useEffect(() => {
-    const socket = getSocket();
     if (!socket) return;
 
     const handleNew = ({ notification }) => {
@@ -33,7 +34,7 @@ export function NotificationBell() {
 
     socket.on('notification:new', handleNew);
     return () => socket.off('notification:new', handleNew);
-  }, [queryClient, isAuthenticated]);
+  }, [queryClient, isAuthenticated, socket]);
 
   const markOneMutation = useMutation({
     mutationFn: (id) => api.patch(`/notifications/${id}/read`),

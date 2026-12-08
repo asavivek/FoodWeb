@@ -20,6 +20,8 @@ import {
   suspendRestaurant,
   toggleAdminCoupon,
   toggleReviewVisibility,
+  updateAdminOrderStatus,
+  updateAdminOrderStatusSchema,
   updateAdminSettings,
   updateAdminTicket,
   updateDeliveryPartnerApproval,
@@ -47,6 +49,11 @@ router.get('/delivery-partners', listDeliveryPartners);
 router.patch('/delivery-partners/:id/status', updateDeliveryPartnerApproval);
 
 router.get('/orders', listAdminOrders);
+router.patch(
+  '/orders/:id/status',
+  validateRequest({ body: updateAdminOrderStatusSchema }),
+  updateAdminOrderStatus
+);
 router.get('/payments', listAdminPayments);
 router.get('/refunds', listAdminRefunds);
 

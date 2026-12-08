@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { DeliveryAssignment } from '../models/DeliveryAssignment.js';
 import { Order } from '../models/Order.js';
 import { Payment } from '../models/Payment.js';
+import { Refund } from '../models/Refund.js';
 import { Restaurant } from '../models/Restaurant.js';
 import { Transaction } from '../models/Transaction.js';
 import { User } from '../models/User.js';
@@ -17,9 +18,18 @@ import {
   SOCKET_EVENTS,
 } from '../utils/constants.js';
 import { createNotification } from '../services/notificationService.js';
-import { emitToOrder, emitToRole } from '../sockets/index.js';
+import {
+  emitDeliveryAssignmentOffer,
+  emitToOrder,
+  evictUserFromOrderRoom,
+} from '../sockets/index.js';
 import { recordActivity } from '../services/activityLogService.js';
 import { runWithOptionalTransaction } from '../config/db.js';
+import {
+  assertValidOrderTransition,
+  buildOrderEventPayload,
+  emitCommittedOrderLifecycle,
+} from '../services/orderLifecycleService.js';
 
 const HTTP_URL_SCHEMA = z
   .string()
@@ -51,6 +61,14 @@ export const updateDeliveryOrderStatusSchema = z.object({
 
 export const reportDeliveryIssueSchema = z.object({
   reason: z.string().trim().min(5, 'Issue reason must be at least 5 characters').max(300),
+});
+
+export const failDeliverySchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(5, 'Failure reason must be at least 5 characters')
+    .max(300),
 });
 
 export const updateDeliveryProfileSchema = z.object({
@@ -114,10 +132,15 @@ export const updateLocation = asyncHandler(async (req, res) => {
   });
 
   if (activeOrder) {
-    emitToOrder(activeOrder, SOCKET_EVENTS.DELIVERY_LOCATION, {
-      orderId: activeOrder._id,
-      location: { lat, lng, updatedAt: new Date().toISOString() },
-    });
+    emitToOrder(
+      activeOrder,
+      SOCKET_EVENTS.DELIVERY_LOCATION,
+      {
+        orderId: activeOrder._id.toString(),
+        location: { lat, lng, updatedAt: new Date().toISOString() },
+      },
+      { includeAdmin: false }
+    );
   }
 
   return sendSuccess(res, {
@@ -223,7 +246,16 @@ export const acceptAssignment = asyncHandler(async (req, res) => {
         orderStatus: ORDER_STATUS.READY_FOR_PICKUP,
         deliveryPartnerId: null,
       },
-      { $set: { deliveryPartnerId: req.user._id } },
+      {
+        $set: { deliveryPartnerId: req.user._id },
+        $push: {
+          statusHistory: {
+            status: ORDER_STATUS.READY_FOR_PICKUP,
+            updatedBy: req.user._id,
+            note: `Delivery partner ${req.user.name} accepted assignment`,
+          },
+        },
+      },
       { new: true, ...sessionOpts }
     );
 
@@ -250,10 +282,9 @@ export const acceptAssignment = asyncHandler(async (req, res) => {
       relatedUrl: `/account/orders/${order._id}`,
     });
 
-    emitToOrder(order, SOCKET_EVENTS.DELIVERY_ACCEPTED, {
-      orderId: order._id,
+    emitCommittedOrderLifecycle(order, SOCKET_EVENTS.DELIVERY_ACCEPTED, {
       deliveryPartner: {
-        _id: req.user._id,
+        _id: req.user._id.toString(),
         name: req.user.name,
         phone: req.user.phone,
         vehicleType: req.user.deliveryProfile?.vehicleType,
@@ -344,16 +375,21 @@ export const releaseAssignment = asyncHandler(async (req, res) => {
     return { assignment: claimed, order: releasedOrder };
   });
 
+  evictUserFromOrderRoom(req.user._id, order._id);
+
   const restaurant = await Restaurant.findById(order.restaurantId).select(
     'restaurantName address.city'
   );
-  emitToRole(ROLES.DELIVERY, SOCKET_EVENTS.DELIVERY_ASSIGNED, {
-    assignmentId: assignment._id,
-    orderId: order._id,
+  emitDeliveryAssignmentOffer(assignment, SOCKET_EVENTS.DELIVERY_ASSIGNED, {
+    assignmentId: assignment._id.toString(),
+    orderId: order._id.toString(),
     orderNumber: order.orderNumber,
     restaurantName: restaurant?.restaurantName || 'Restaurant',
     city: restaurant?.address?.city || '',
     deliveryEarning: assignment.deliveryEarning,
+  });
+  emitCommittedOrderLifecycle(order, SOCKET_EVENTS.ORDER_STATUS, {
+    releasedForReassignment: true,
   });
 
   return sendSuccess(res, {
@@ -396,6 +432,10 @@ export const reportDeliveryIssue = asyncHandler(async (req, res) => {
     { new: true }
   );
 
+  if (!order) {
+    throw new ApiError(409, 'Order status changed concurrently. Please refresh and try again.');
+  }
+
   const restaurant = await Restaurant.findById(order.restaurantId).select('ownerId restaurantName');
   if (restaurant?.ownerId) {
     await createNotification({
@@ -424,6 +464,135 @@ export const reportDeliveryIssue = asyncHandler(async (req, res) => {
   });
 });
 
+export const failDelivery = asyncHandler(async (req, res) => {
+  ensureApprovedPartner(req.user);
+  const { reason } = req.body;
+  const failableStatuses = [
+    ORDER_STATUS.READY_FOR_PICKUP,
+    ORDER_STATUS.PICKED_UP,
+    ORDER_STATUS.OUT_FOR_DELIVERY,
+  ];
+  let refund = null;
+
+  const order = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const existing = await Order.findOne(
+      { _id: req.params.id, deliveryPartnerId: req.user._id },
+      null,
+      sessionOpts
+    );
+    if (!existing) {
+      throw new ApiError(404, 'Assigned order not found.');
+    }
+
+    assertValidOrderTransition(existing.orderStatus, ORDER_STATUS.DELIVERY_FAILED, 'delivery');
+    if (!failableStatuses.includes(existing.orderStatus)) {
+      throw new ApiError(
+        400,
+        `Cannot mark delivery as failed from ${existing.orderStatus} status.`
+      );
+    }
+
+    const needsRefund = existing.paymentStatus === PAYMENT_STATUS.PAID;
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: existing._id,
+        deliveryPartnerId: req.user._id,
+        orderStatus: { $in: failableStatuses },
+      },
+      {
+        $set: {
+          orderStatus: ORDER_STATUS.DELIVERY_FAILED,
+          cancellationReason: reason,
+          cancelledBy: req.user._id,
+          ...(needsRefund ? { paymentStatus: PAYMENT_STATUS.REFUND_PENDING } : {}),
+        },
+        $push: {
+          statusHistory: {
+            status: ORDER_STATUS.DELIVERY_FAILED,
+            updatedBy: req.user._id,
+            note: `Delivery failed: ${reason}`,
+          },
+        },
+      },
+      { new: true, ...sessionOpts }
+    );
+
+    if (!updatedOrder) {
+      throw new ApiError(409, 'Order status changed concurrently. Please refresh and try again.');
+    }
+
+    await DeliveryAssignment.findOneAndUpdate(
+      { orderId: updatedOrder._id, deliveryPartnerId: req.user._id },
+      { $set: { assignmentStatus: 'FAILED' } },
+      sessionOpts
+    );
+
+    if (needsRefund) {
+      const payment = await Payment.findOne(
+        { orderId: updatedOrder._id, paymentStatus: 'CAPTURED' },
+        null,
+        sessionOpts
+      );
+      const [createdRefund] = await Refund.create(
+        [
+          {
+            orderId: updatedOrder._id,
+            paymentId: payment?._id || null,
+            customerId: updatedOrder.customerId,
+            amount: updatedOrder.total,
+            reason: `Delivery failed: ${reason}`,
+            status: 'PENDING',
+          },
+        ],
+        sessionOpts
+      );
+      refund = createdRefund;
+    }
+
+    return updatedOrder;
+  });
+
+  const restaurant = await Restaurant.findById(order.restaurantId).select('ownerId restaurantName');
+  await Promise.all([
+    createNotification({
+      userId: order.customerId,
+      title: 'Delivery Failed',
+      message: `Your order ${order.orderNumber} could not be delivered: ${reason}`,
+      category: 'SYSTEM',
+      relatedOrderId: order._id,
+      relatedUrl: `/account/orders/${order._id}`,
+    }),
+    restaurant?.ownerId
+      ? createNotification({
+          userId: restaurant.ownerId,
+          title: 'Delivery Failed',
+          message: `Order ${order.orderNumber} was marked delivery failed by rider: ${reason}`,
+          category: 'SYSTEM',
+          relatedOrderId: order._id,
+          relatedUrl: `/restaurant/orders/${order._id}`,
+        })
+      : Promise.resolve(),
+  ]);
+
+  emitCommittedOrderLifecycle(order, SOCKET_EVENTS.ORDER_STATUS, { reason });
+
+  await recordActivity({
+    actorId: req.user._id,
+    actorRole: ROLES.DELIVERY,
+    action: 'DELIVERY_FAILED',
+    targetType: 'Order',
+    targetId: order._id,
+    metadata: { reason, orderNumber: order.orderNumber },
+    req,
+  });
+
+  return sendSuccess(res, {
+    message: 'Delivery marked as failed.',
+    data: { order, refund },
+  });
+});
+
 export const updateDeliveryOrderStatus = asyncHandler(async (req, res) => {
   ensureApprovedPartner(req.user);
   const { status } = req.body;
@@ -449,7 +618,11 @@ export const updateDeliveryOrderStatus = asyncHandler(async (req, res) => {
     );
     if (!existing) throw new ApiError(404, 'Assigned order not found.');
 
-    if (!expectedPrevStatus || existing.orderStatus !== expectedPrevStatus) {
+    if (!expectedPrevStatus) {
+      throw new ApiError(400, `Invalid delivery status ${status}.`);
+    }
+    assertValidOrderTransition(existing.orderStatus, status, 'delivery');
+    if (existing.orderStatus !== expectedPrevStatus) {
       throw new ApiError(
         400,
         `Invalid delivery status transition from ${existing.orderStatus} to ${status}.`
@@ -579,10 +752,7 @@ export const updateDeliveryOrderStatus = asyncHandler(async (req, res) => {
   });
 
   if (status === ORDER_STATUS.PICKED_UP) {
-    emitToOrder(order, SOCKET_EVENTS.DELIVERY_PICKEDUP, {
-      orderId: order._id,
-      orderStatus: status,
-    });
+    emitCommittedOrderLifecycle(order, SOCKET_EVENTS.DELIVERY_PICKEDUP);
     await createNotification({
       userId: order.customerId,
       title: 'Order Picked Up',
@@ -592,10 +762,7 @@ export const updateDeliveryOrderStatus = asyncHandler(async (req, res) => {
       relatedUrl: `/account/orders/${order._id}`,
     });
   } else if (status === ORDER_STATUS.OUT_FOR_DELIVERY) {
-    emitToOrder(order, SOCKET_EVENTS.DELIVERY_OUT_FOR_DELIVERY, {
-      orderId: order._id,
-      orderStatus: status,
-    });
+    emitCommittedOrderLifecycle(order, SOCKET_EVENTS.DELIVERY_OUT_FOR_DELIVERY);
     await createNotification({
       userId: order.customerId,
       title: 'Out for Delivery',
@@ -605,10 +772,10 @@ export const updateDeliveryOrderStatus = asyncHandler(async (req, res) => {
       relatedUrl: `/account/orders/${order._id}`,
     });
   } else if (status === ORDER_STATUS.DELIVERED) {
-    emitToOrder(order, SOCKET_EVENTS.DELIVERY_DELIVERED, {
-      orderId: order._id,
-      orderStatus: status,
-    });
+    const deliveredPayload = buildOrderEventPayload(order);
+    emitToOrder(order, SOCKET_EVENTS.DELIVERY_COMPLETED, deliveredPayload);
+    emitToOrder(order, SOCKET_EVENTS.DELIVERY_DELIVERED, deliveredPayload);
+    emitToOrder(order, SOCKET_EVENTS.ORDER_STATUS, deliveredPayload);
 
     await createNotification({
       userId: order.customerId,

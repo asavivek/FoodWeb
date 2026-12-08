@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
 import { api, getApiErrorMessage } from '../../services/api';
-import { getSocket } from '../../hooks/useSocket';
+import { markSocketEventProcessed, useSocket } from '../../hooks/useSocket';
 import { StatusBadge } from '../../components/common/StatusBadge';
 
 export function RestaurantOrdersPage() {
@@ -22,22 +22,63 @@ export function RestaurantOrdersPage() {
     retry: false,
   });
 
+  const socket = useSocket();
+
   useEffect(() => {
-    const socket = getSocket();
     if (!socket) return;
+
     const onNewOrder = (payload) => {
+      if (
+        !markSocketEventProcessed(payload, `rest-new:${payload?.orderId || payload?.orderNumber || ''}`)
+      ) {
+        return;
+      }
       toast.success(`New Order ${payload.orderNumber}!`);
       queryClient.invalidateQueries({ queryKey: ['restaurant-orders'] });
     };
-    const onUpdate = () => queryClient.invalidateQueries({ queryKey: ['restaurant-orders'] });
 
-    socket.on('order:placed', onNewOrder);
-    socket.on('order:cancelled', onUpdate);
-    return () => {
-      socket.off('order:placed', onNewOrder);
-      socket.off('order:cancelled', onUpdate);
+    const onUpdate = (payload) => {
+      if (
+        payload &&
+        !markSocketEventProcessed(
+          payload,
+          `rest-upd:${payload?.orderId || ''}:${payload?.orderStatus || ''}:${payload?.statusVersion || ''}`
+        )
+      ) {
+        return;
+      }
+      queryClient.invalidateQueries({ queryKey: ['restaurant-orders'] });
     };
-  }, [queryClient]);
+
+    const onReconnect = () => {
+      queryClient.invalidateQueries({ queryKey: ['restaurant-orders'] });
+    };
+
+    const statusEvents = [
+      'order:status',
+      'order:accepted',
+      'order:rejected',
+      'order:cancelled',
+      'delivery:accepted',
+      'delivery:pickedup',
+      'delivery:outfordelivery',
+      'delivery:delivered',
+      'delivery:completed',
+    ];
+    socket.on('order:created', onNewOrder);
+    socket.on('order:placed', onNewOrder);
+    statusEvents.forEach((ev) => socket.on(ev, onUpdate));
+    socket.on('connect', onReconnect);
+    socket.io?.on?.('reconnect', onReconnect);
+
+    return () => {
+      socket.off('order:created', onNewOrder);
+      socket.off('order:placed', onNewOrder);
+      statusEvents.forEach((ev) => socket.off(ev, onUpdate));
+      socket.off('connect', onReconnect);
+      socket.io?.off?.('reconnect', onReconnect);
+    };
+  }, [queryClient, socket]);
 
   const acceptMutation = useMutation({
     mutationFn: (id) => api.patch(`/restaurant/orders/${id}/accept`),
@@ -82,8 +123,14 @@ export function RestaurantOrdersPage() {
           <option value="RESTAURANT_ACCEPTED">Accepted</option>
           <option value="PREPARING">Preparing</option>
           <option value="READY_FOR_PICKUP">Ready for Pickup</option>
+          <option value="PICKED_UP">Picked Up</option>
+          <option value="OUT_FOR_DELIVERY">Out for Delivery</option>
           <option value="DELIVERED">Delivered</option>
+          <option value="DELIVERY_FAILED">Delivery Failed</option>
+          <option value="RESTAURANT_REJECTED">Rejected</option>
           <option value="CANCELLED">Cancelled</option>
+          <option value="REFUND_PENDING">Refund Pending</option>
+          <option value="REFUNDED">Refunded</option>
         </select>
       </div>
 

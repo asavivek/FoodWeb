@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
 import { api, getApiErrorMessage } from '../../services/api';
+import { markSocketEventProcessed, useSocket } from '../../hooks/useSocket';
 import { StatusBadge } from '../../components/common/StatusBadge';
 
 export function AdminUsersPage() {
@@ -281,10 +282,39 @@ export function AdminDeliveryPartnersPage() {
 }
 
 export function AdminOrdersPage() {
+  const queryClient = useQueryClient();
   const { data: orders = [] } = useQuery({
     queryKey: ['admin-orders'],
     queryFn: async () => (await api.get('/admin/orders')).data.data.orders,
   });
+
+  const socket = useSocket();
+
+  useEffect(() => {
+    if (!socket) return;
+    const refresh = (payload) => {
+      if (
+        payload &&
+        !markSocketEventProcessed(
+          payload,
+          `admin-orders:${payload?.orderId || ''}:${payload?.orderStatus || ''}:${payload?.statusVersion || ''}`
+        )
+      ) {
+        return;
+      }
+      queryClient.invalidateQueries({ queryKey: ['admin-orders'] });
+    };
+    const onReconnect = () => queryClient.invalidateQueries({ queryKey: ['admin-orders'] });
+    const events = ['order:created', 'order:status', 'order:cancelled', 'delivery:completed'];
+    events.forEach((ev) => socket.on(ev, refresh));
+    socket.on('connect', onReconnect);
+    socket.io?.on?.('reconnect', onReconnect);
+    return () => {
+      events.forEach((ev) => socket.off(ev, refresh));
+      socket.off('connect', onReconnect);
+      socket.io?.off?.('reconnect', onReconnect);
+    };
+  }, [queryClient, socket]);
 
   return (
     <div className="space-y-4">
@@ -360,6 +390,34 @@ export function AdminRefundsPage() {
     queryKey: ['admin-refunds'],
     queryFn: async () => (await api.get('/admin/refunds')).data.data.refunds,
   });
+
+  const socket = useSocket();
+
+  useEffect(() => {
+    if (!socket) return;
+    const refresh = (payload) => {
+      if (
+        payload &&
+        !markSocketEventProcessed(
+          payload,
+          `admin-refunds:${payload?.orderId || ''}:${payload?.orderStatus || ''}:${payload?.statusVersion || ''}`
+        )
+      ) {
+        return;
+      }
+      queryClient.invalidateQueries({ queryKey: ['admin-refunds'] });
+    };
+    const onReconnect = () => queryClient.invalidateQueries({ queryKey: ['admin-refunds'] });
+    const events = ['order:status', 'order:cancelled', 'order:rejected'];
+    events.forEach((ev) => socket.on(ev, refresh));
+    socket.on('connect', onReconnect);
+    socket.io?.on?.('reconnect', onReconnect);
+    return () => {
+      events.forEach((ev) => socket.off(ev, refresh));
+      socket.off('connect', onReconnect);
+      socket.io?.off?.('reconnect', onReconnect);
+    };
+  }, [queryClient, socket]);
 
   const refundMutation = useMutation({
     mutationFn: ({ refundId, action }) => api.post('/payments/refund', { refundId, action }),
