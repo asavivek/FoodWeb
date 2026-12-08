@@ -30,6 +30,12 @@ import {
   buildOrderEventPayload,
   emitCommittedOrderLifecycle,
 } from '../services/orderLifecycleService.js';
+import {
+  bindAssetToEntity,
+  hydrateSignedKycDocuments,
+  safeDeleteAssetIfUnreferenced,
+  verifyOwnedAssetForEntity,
+} from '../services/assetService.js';
 
 const HTTP_URL_SCHEMA = z
   .string()
@@ -900,13 +906,59 @@ export const updateDeliveryProfile = asyncHandler(async (req, res) => {
   if (req.body.aadharOrIdNumber !== undefined) {
     user.deliveryProfile.aadharOrIdNumber = req.body.aadharOrIdNumber;
   }
+
+  let removedDocPublicIds = [];
+  const nextDocPublicIds = [];
   if (req.body.documents !== undefined) {
-    user.deliveryProfile.documents = req.body.documents;
+    const existingDocs = user.deliveryProfile?.documents || [];
+    const existingPublicIds = existingDocs.map((d) => d.publicId).filter(Boolean);
+    const existingSet = new Set(existingPublicIds);
+    const normalizedDocs = [];
+
+    for (const doc of req.body.documents) {
+      const pid = String(doc.publicId || '').trim();
+      if (pid) {
+        await verifyOwnedAssetForEntity({
+          publicId: pid,
+          currentPublicId: existingSet.has(pid) ? pid : '',
+          user: req.user,
+          allowedFolders: ['foodweb/kyc'],
+        });
+        nextDocPublicIds.push(pid);
+        // Never persist permanent public URLs for private KYC assets
+        normalizedDocs.push({ label: doc.label, url: '', publicId: pid });
+      } else {
+        normalizedDocs.push({ label: doc.label, url: doc.url, publicId: '' });
+      }
+    }
+
+    const nextSet = new Set(nextDocPublicIds);
+    removedDocPublicIds = existingPublicIds.filter((pid) => !nextSet.has(pid));
+    user.deliveryProfile.documents = normalizedDocs;
   }
+
   await user.save();
+
+  for (const oldPid of removedDocPublicIds) {
+    await safeDeleteAssetIfUnreferenced(oldPid, {
+      excludeModel: 'User',
+      excludeId: user._id,
+      actorUser: req.user,
+    });
+  }
+  for (const newPid of nextDocPublicIds) {
+    await bindAssetToEntity(newPid, 'User', user._id);
+  }
+
+  const safeUser = user.toSafeJSON();
+  if (safeUser.deliveryProfile?.documents?.length) {
+    safeUser.deliveryProfile.documents = await hydrateSignedKycDocuments(
+      safeUser.deliveryProfile.documents
+    );
+  }
 
   return sendSuccess(res, {
     message: 'Delivery profile updated.',
-    data: { user: user.toSafeJSON() },
+    data: { user: safeUser },
   });
 });

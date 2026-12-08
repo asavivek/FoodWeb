@@ -5,15 +5,26 @@ import { Restaurant } from '../models/Restaurant.js';
 import { ApiError } from '../utils/ApiError.js';
 import { sendSuccess } from '../utils/ApiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
-import { deleteImage } from '../services/cloudinaryService.js';
+import {
+  bindAssetToEntity,
+  safeDeleteAssetIfUnreferenced,
+  verifyOwnedAssetForEntity,
+} from '../services/assetService.js';
 import { runWithOptionalTransaction } from '../config/db.js';
+
+const HTTP_IMAGE_URL_SCHEMA = z
+  .string()
+  .trim()
+  .refine((val) => val === '' || /^https?:\/\/.+/i.test(val), {
+    message: 'Image URL must start with http:// or https://',
+  });
 
 export const updateProfileSchema = z.object({
   name: z.string().trim().min(2).max(80).optional(),
   phone: z.string().trim().min(10).max(16).optional(),
   profileImage: z
     .object({
-      url: z.string().url().or(z.literal('')),
+      url: HTTP_IMAGE_URL_SCHEMA,
       publicId: z.string().optional().default(''),
     })
     .optional(),
@@ -48,19 +59,38 @@ export const updateProfile = asyncHandler(async (req, res) => {
   const user = await User.findById(req.user._id);
   if (!user) throw new ApiError(404, 'User not found.');
 
+  const oldPublicId = user.profileImage?.publicId || '';
+  if (req.body.profileImage?.publicId) {
+    await verifyOwnedAssetForEntity({
+      publicId: req.body.profileImage.publicId,
+      currentPublicId: oldPublicId,
+      user: req.user,
+      allowedFolders: ['foodweb/avatars'],
+    });
+  }
+
   if (req.body.name) user.name = req.body.name;
   if (req.body.phone) user.phone = req.body.phone;
-
-  if (req.body.profileImage) {
-    const oldPublicId = user.profileImage?.publicId;
-    const newPublicId = req.body.profileImage.publicId;
-    if (oldPublicId && oldPublicId !== newPublicId) {
-      await deleteImage(oldPublicId);
-    }
+  if (req.body.profileImage !== undefined) {
     user.profileImage = req.body.profileImage;
   }
 
   await user.save();
+
+  if (
+    req.body.profileImage !== undefined &&
+    oldPublicId &&
+    req.body.profileImage.publicId !== oldPublicId
+  ) {
+    await safeDeleteAssetIfUnreferenced(oldPublicId, {
+      excludeModel: 'User',
+      excludeId: user._id,
+      actorUser: req.user,
+    });
+  }
+  if (user.profileImage?.publicId) {
+    await bindAssetToEntity(user.profileImage.publicId, 'User', user._id);
+  }
 
   return sendSuccess(res, {
     message: 'Profile updated successfully.',

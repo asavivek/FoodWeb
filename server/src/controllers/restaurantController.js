@@ -9,7 +9,11 @@ import { ApiError } from '../utils/ApiError.js';
 import { sendSuccess } from '../utils/ApiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { APPROVAL_STATUS, ORDER_STATUS, ROLES } from '../utils/constants.js';
-import { deleteImage } from '../services/cloudinaryService.js';
+import {
+  bindAssetToEntity,
+  safeDeleteAssetIfUnreferenced,
+  verifyOwnedAssetForEntity,
+} from '../services/assetService.js';
 
 function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -380,15 +384,56 @@ export const updateRestaurant = asyncHandler(async (req, res) => {
   delete updates.totalReviews;
   delete updates.slug;
 
-  if (updates.logo?.publicId && restaurant.logo?.publicId && updates.logo.publicId !== restaurant.logo.publicId) {
-    await deleteImage(restaurant.logo.publicId);
+  const oldLogoPublicId = restaurant.logo?.publicId || '';
+  const oldBannerPublicId = restaurant.banner?.publicId || '';
+
+  if (updates.logo?.publicId) {
+    await verifyOwnedAssetForEntity({
+      publicId: updates.logo.publicId,
+      currentPublicId: oldLogoPublicId,
+      user: req.user,
+      restaurantId: restaurant._id,
+      allowedFolders: ['foodweb/logos'],
+    });
   }
-  if (updates.banner?.publicId && restaurant.banner?.publicId && updates.banner.publicId !== restaurant.banner.publicId) {
-    await deleteImage(restaurant.banner.publicId);
+  if (updates.banner?.publicId) {
+    await verifyOwnedAssetForEntity({
+      publicId: updates.banner.publicId,
+      currentPublicId: oldBannerPublicId,
+      user: req.user,
+      restaurantId: restaurant._id,
+      allowedFolders: ['foodweb/banners'],
+    });
   }
 
   Object.assign(restaurant, updates);
   await restaurant.save();
+
+  if (updates.logo !== undefined && oldLogoPublicId && updates.logo.publicId !== oldLogoPublicId) {
+    await safeDeleteAssetIfUnreferenced(oldLogoPublicId, {
+      excludeModel: 'Restaurant',
+      excludeId: restaurant._id,
+      actorUser: req.user,
+    });
+  }
+  if (
+    updates.banner !== undefined &&
+    oldBannerPublicId &&
+    updates.banner.publicId !== oldBannerPublicId
+  ) {
+    await safeDeleteAssetIfUnreferenced(oldBannerPublicId, {
+      excludeModel: 'Restaurant',
+      excludeId: restaurant._id,
+      actorUser: req.user,
+    });
+  }
+
+  if (restaurant.logo?.publicId) {
+    await bindAssetToEntity(restaurant.logo.publicId, 'Restaurant', restaurant._id);
+  }
+  if (restaurant.banner?.publicId) {
+    await bindAssetToEntity(restaurant.banner.publicId, 'Restaurant', restaurant._id);
+  }
 
   return sendSuccess(res, {
     message: 'Restaurant updated successfully.',

@@ -41,6 +41,19 @@ export const sensitiveRateLimiter = rateLimit({
   },
 });
 
+export const uploadRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 25,
+  keyGenerator: (req) => (req.user?._id ? `user:${req.user._id.toString()}` : req.ip),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: shouldSkipRateLimit,
+  message: {
+    success: false,
+    message: 'Upload rate limit exceeded. Please wait before uploading more images.',
+  },
+});
+
 export const apiRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 600,

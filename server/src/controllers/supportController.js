@@ -5,6 +5,14 @@ import { ApiError } from '../utils/ApiError.js';
 import { sendSuccess } from '../utils/ApiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { ROLES } from '../utils/constants.js';
+import { bindAssetToEntity, verifyOwnedAssetForEntity } from '../services/assetService.js';
+
+const HTTP_IMAGE_URL_SCHEMA = z
+  .string()
+  .trim()
+  .refine((val) => /^https?:\/\/.+/i.test(val), {
+    message: 'Attachment URL must start with http:// or https://',
+  });
 
 export const createTicketSchema = z.object({
   orderId: z.string().optional().nullable(),
@@ -19,7 +27,12 @@ export const createTicketSchema = z.object({
   subject: z.string().trim().min(4).max(200),
   description: z.string().trim().min(10).max(2000),
   attachments: z
-    .array(z.object({ url: z.string().url(), publicId: z.string().optional().default('') }))
+    .array(
+      z.object({
+        url: HTTP_IMAGE_URL_SCHEMA,
+        publicId: z.string().optional().default(''),
+      })
+    )
     .optional()
     .default([]),
 });
@@ -29,6 +42,17 @@ export const replyTicketSchema = z.object({
 });
 
 export const createTicket = asyncHandler(async (req, res) => {
+  const attachments = req.body.attachments || [];
+  for (const att of attachments) {
+    if (att.publicId) {
+      await verifyOwnedAssetForEntity({
+        publicId: att.publicId,
+        user: req.user,
+        allowedFolders: ['foodweb/support', 'foodweb/tickets'],
+      });
+    }
+  }
+
   const ticketNumber = `TKT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
   const ticket = await SupportTicket.create({
     ticketNumber,
@@ -37,16 +61,22 @@ export const createTicket = asyncHandler(async (req, res) => {
     category: req.body.category,
     subject: req.body.subject,
     description: req.body.description,
-    attachments: req.body.attachments || [],
+    attachments,
     messages: [
       {
         senderId: req.user._id,
         senderRole: req.user.role,
         message: req.body.description,
-        attachments: req.body.attachments || [],
+        attachments,
       },
     ],
   });
+
+  for (const att of attachments) {
+    if (att.publicId) {
+      await bindAssetToEntity(att.publicId, 'SupportTicket', ticket._id);
+    }
+  }
 
   return sendSuccess(res, {
     statusCode: 201,

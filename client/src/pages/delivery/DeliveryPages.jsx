@@ -925,8 +925,13 @@ export function DeliveryProfilePage() {
                     )
                   )
                 }
-                folder="foodweb/uploads"
+                folder="foodweb/kyc"
               />
+              {!doc.publicId && doc.url && (
+                <p className="text-[11px] text-amber-700">
+                  Legacy public document link — re-upload when Cloudinary is enabled to store privately.
+                </p>
+              )}
             </div>
           ))}
         </div>

@@ -16,6 +16,7 @@ import {
 } from '../utils/jwt.js';
 import { sendPasswordResetEmail, sendVerificationEmail } from '../services/emailService.js';
 import { recordActivity } from '../services/activityLogService.js';
+import { hydrateSignedKycDocuments } from '../services/assetService.js';
 
 function slugify(text) {
   return text
@@ -171,11 +172,18 @@ export const login = asyncHandler(async (req, res) => {
     req,
   });
 
+  const safeLoginUser = user.toSafeJSON();
+  if (safeLoginUser.deliveryProfile?.documents?.length) {
+    safeLoginUser.deliveryProfile.documents = await hydrateSignedKycDocuments(
+      safeLoginUser.deliveryProfile.documents
+    );
+  }
+
   return sendSuccess(res, {
     statusCode: 200,
     message: 'Logged in successfully.',
     data: {
-      user: user.toSafeJSON(),
+      user: safeLoginUser,
       restaurant,
       accessToken,
     },
@@ -331,11 +339,18 @@ export const getMe = asyncHandler(async (req, res) => {
     restaurant = await Restaurant.findOne({ ownerId: req.user._id });
   }
 
+  const safeMeUser = req.user.toSafeJSON();
+  if (safeMeUser.deliveryProfile?.documents?.length) {
+    safeMeUser.deliveryProfile.documents = await hydrateSignedKycDocuments(
+      safeMeUser.deliveryProfile.documents
+    );
+  }
+
   return sendSuccess(res, {
     statusCode: 200,
     message: 'Current user profile fetched.',
     data: {
-      user: req.user.toSafeJSON(),
+      user: safeMeUser,
       restaurant,
     },
   });

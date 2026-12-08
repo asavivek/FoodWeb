@@ -6,7 +6,11 @@ import { ApiError } from '../utils/ApiError.js';
 import { sendSuccess } from '../utils/ApiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { APPROVAL_STATUS, FOOD_TYPE } from '../utils/constants.js';
-import { deleteImage } from '../services/cloudinaryService.js';
+import {
+  bindAssetToEntity,
+  safeDeleteAssetIfUnreferenced,
+  verifyOwnedAssetForEntity,
+} from '../services/assetService.js';
 
 async function getOwnedRestaurant(userId) {
   const restaurant = await Restaurant.findOne({ ownerId: userId });
@@ -191,10 +195,23 @@ export const createMenuItem = asyncHandler(async (req, res) => {
     throw new ApiError(404, 'Selected menu category does not belong to your restaurant.');
   }
 
+  if (req.body.image?.publicId) {
+    await verifyOwnedAssetForEntity({
+      publicId: req.body.image.publicId,
+      user: req.user,
+      restaurantId: restaurant._id,
+      allowedFolders: ['foodweb/menu'],
+    });
+  }
+
   const item = await MenuItem.create({
     ...req.body,
     restaurantId: restaurant._id,
   });
+
+  if (item.image?.publicId) {
+    await bindAssetToEntity(item.image.publicId, 'MenuItem', item._id);
+  }
 
   return sendSuccess(res, {
     statusCode: 201,
@@ -217,16 +234,30 @@ export const updateMenuItem = asyncHandler(async (req, res) => {
     if (!category) throw new ApiError(404, 'Invalid category.');
   }
 
-  if (
-    req.body.image?.publicId &&
-    item.image?.publicId &&
-    req.body.image.publicId !== item.image.publicId
-  ) {
-    await deleteImage(item.image.publicId);
+  const oldPublicId = item.image?.publicId || '';
+  if (req.body.image?.publicId) {
+    await verifyOwnedAssetForEntity({
+      publicId: req.body.image.publicId,
+      currentPublicId: oldPublicId,
+      user: req.user,
+      restaurantId: restaurant._id,
+      allowedFolders: ['foodweb/menu'],
+    });
   }
 
   Object.assign(item, req.body);
   await item.save();
+
+  if (req.body.image !== undefined && oldPublicId && req.body.image.publicId !== oldPublicId) {
+    await safeDeleteAssetIfUnreferenced(oldPublicId, {
+      excludeModel: 'MenuItem',
+      excludeId: item._id,
+      actorUser: req.user,
+    });
+  }
+  if (item.image?.publicId) {
+    await bindAssetToEntity(item.image.publicId, 'MenuItem', item._id);
+  }
 
   return sendSuccess(res, { message: 'Menu item updated.', data: { item } });
 });
@@ -257,7 +288,11 @@ export const deleteMenuItem = asyncHandler(async (req, res) => {
   if (!item) throw new ApiError(404, 'Menu item not found.');
 
   if (item.image?.publicId) {
-    await deleteImage(item.image.publicId);
+    await safeDeleteAssetIfUnreferenced(item.image.publicId, {
+      excludeModel: 'MenuItem',
+      excludeId: item._id,
+      actorUser: req.user,
+    });
   }
 
   return sendSuccess(res, { message: 'Menu item deleted.' });

@@ -557,3 +557,126 @@
   - `GET /api/v1/payments/config-status`: `200 OK`, `{ razorpayConfigured: false, keyId: "", currency: "INR" }` (confirms Razorpay remains safely disabled without exposing secrets).
   - Unauthenticated endpoint protection: `POST /api/v1/payments/create-order`, `/verify`, `/refund-request`, and `/refund` all returned `401`; `POST /api/v1/payments/webhook` with unconfigured webhook secret returned safe `503` (`"RAZORPAY_WEBHOOK_SECRET is not configured."`).
   - Authenticated `CUSTOMER` session (`200` login, `200` logout): `POST /api/v1/payments/refund` rejected with `403` (`"Access denied. Required role: ADMIN."`), `POST /api/v1/payments/create-order` and `/verify` returned safe `503` (`"Online payment is unavailable because Razorpay credentials are not configured."` / verification unavailable), and `POST /api/v1/payments/refund-request` (`{ reason: "ab" }`) rejected at Zod validation (`400`, `"Refund reason is required"`). No real payments, refunds, credentials, or order data were touched.
+
+---
+
+## Phase 10 – Cloudinary Image Upload & Storage Audit (Audit Only)
+
+> **Audit Verdict:** **DO NOT ENABLE IN PRODUCTION YET** until Priority 1 security & data-integrity fixes (magic-byte file validation, `publicId` ownership/IDOR prevention, post-DB-commit asset deletion, private KYC asset handling, and upload rate/role limits) are implemented and tested.
+
+### 14-Area Audit Findings (`PASS` / `WARNING` / `FAIL`)
+
+1. **Cloudinary Configuration & Environment Variables — `PASS` (with `WARNING`):**
+   - **PASS:** [env.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/config/env.js#L23-L25) and [cloudinaryService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/cloudinaryService.js#L6-L25) keep `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` strictly server-side, enforce `secure: true`, and return safe `503` when unconfigured. `/api/v1/uploads/status` returns only `{ cloudinaryConfigured: boolean }`.
+   - **WARNING:** `cloudinary.config(...)` is called redundantly on every request, no startup config warning is emitted, and private asset delivery (`type: 'authenticated'` / `'private'`) is not configured for sensitive documents.
+
+2. **Image Upload Endpoints & Authentication — `WARNING`:**
+   - **PASS:** [uploadRoutes.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/routes/uploadRoutes.js#L8-L9) enforces `authenticateUser` on both `GET /api/v1/uploads/status` and `POST /api/v1/uploads/image`.
+   - **WARNING:** `POST /api/v1/uploads/image` has **no role-based folder authorization** (any `CUSTOMER` can upload to `foodweb/logos`, `foodweb/banners`, or `foodweb/menu`), **no dedicated upload-specific rate limiter** to prevent Cloudinary quota/memory abuse, and **no authenticated delete endpoint** for unused/abandoned uploads.
+
+3. **Restaurant Menu Image Uploads — `WARNING`:**
+   - **PASS:** [RestaurantMenuPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/restaurant/RestaurantMenuPage.jsx#L272-L277) uploads via `folder="foodweb/menu"`, [menuController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/menuController.js#L28-L33) enforces `http(s)://` URLs and restaurant ownership/status checks, and `updateMenuItem`/`deleteMenuItem` invoke `deleteImage()`.
+   - **WARNING:** See Areas 9 & 12 — old `publicId` is deleted *before* `item.save()`, clearing an image (`url: '', publicId: ''`) skips `deleteImage()`, and supplied `publicId` ownership is not verified.
+
+4. **Restaurant Profile & Logo Uploads — `WARNING`:**
+   - **PASS:** [RestaurantProfilePage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/restaurant/RestaurantProfilePage.jsx#L148-L159) uploads logos/banners to `foodweb/logos` & `foodweb/banners`, and [restaurantController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/restaurantController.js#L343-L397) validates owner/admin access and `http(s)://` URLs.
+   - **WARNING:** `deleteImage()` runs *before* `restaurant.save()`, clearing `logo`/`banner` to empty leaves old Cloudinary assets intact, and `publicId` ownership is not validated.
+
+5. **Delivery Partner Document (KYC) Uploads — `FAIL`:**
+   - **FAIL:** [DeliveryPages.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/delivery/DeliveryPages.jsx#L918-L929) uploads sensitive KYC documents (Driving License / Aadhar) using generic `folder="foodweb/uploads"`, storing them as **publicly accessible Cloudinary URLs** instead of authenticated/private resources.
+   - **FAIL:** [deliveryController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/deliveryController.js#L879-L912) never calls `deleteImage()` when a partner removes or replaces KYC documents, leaving sensitive IDs orphaned in Cloudinary storage indefinitely. PDF KYC uploads are also unsupported.
+
+6. **File Type, MIME Type & File Size Validation — `FAIL`:**
+   - **PASS:** [upload.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/middleware/upload.js#L4-L22) enforces a `5 MB` cap and `['image/jpeg', 'image/png', 'image/webp']` MIME check, with `MulterError` mapped cleanly to HTTP `400` in [errorHandler.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/middleware/errorHandler.js#L32-L34).
+   - **FAIL:** **No magic-byte signature validation.** `fileFilter` trusts only the client-supplied `Content-Type` (`file.mimetype`), allowing non-image payloads (HTML/SVG/executables/polyglots) with a spoofed `image/jpeg` header into server memory and Cloudinary upload streams.
+
+7. **Image Resizing, Compression & Optimization — `WARNING`:**
+   - **PASS:** [cloudinaryService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/cloudinaryService.js#L36) applies `{ quality: 'auto', fetch_format: 'auto', width: 1600, crop: 'limit' }` and `resource_type: 'image'`.
+   - **WARNING:** Uniform `1600px` limit applies identically to small avatars/logos and banners; no explicit EXIF/GPS metadata stripping policy is documented/enforced per folder (critical for avatars and delivery KYC).
+
+8. **Cloudinary Folder Organization — `FAIL`:**
+   - **FAIL:** `ALLOWED_FOLDERS` in [uploadController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/uploadController.js#L6-L13) does not match actual UI callers: [CustomerReviewsAndSupport.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/customer/CustomerReviewsAndSupport.jsx#L165) requests `foodweb/support` (silently redirected to `foodweb/uploads` instead of `foodweb/tickets`), and delivery KYC uses generic `foodweb/uploads`. Folders are not tenant/user-prefixed (e.g., `foodweb/menu/<restaurantId>` or `foodweb/kyc/<userId>`), preventing prefix-based ownership enforcement.
+
+9. **Secure Deletion & Replacement of Old Images — `FAIL`:**
+   - **FAIL:** **Pre-save deletion data-loss bug** in [menuController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/menuController.js#L220-L229), [restaurantController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/restaurantController.js#L383-L391), and [userController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/userController.js#L54-L63): `deleteImage(oldPublicId)` executes *before* `await *.save()`. A failed DB save permanently destroys the existing image.
+   - **FAIL:** Clearing an image (`url: '', publicId: ''`) bypasses `deleteImage()` in menu, restaurant, and user updates, and `deleteImage()` ignores `'not found'` vs real API errors cleanly without logging.
+
+10. **Error Handling & Failed Upload Recovery — `WARNING`:**
+    - **PASS:** Missing files return `400`, Multer errors return `400`, missing Cloudinary credentials return `503`.
+    - **WARNING:** `uploadImageBuffer()` forwards raw SDK `error.message` into `502` responses (`Cloudinary upload failed: ...`), has no `timeout` configured on `upload_stream`, and lacks stream `'error'` handler cleanup guarantees.
+
+11. **Frontend Upload Progress & Error Handling — `WARNING`:**
+    - **PASS:** [ImageUploader.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/components/common/ImageUploader.jsx) validates MIME & `5 MB` size client-side, resets input value on error, shows spinner + unconfigured status hint, and displays error toasts.
+    - **WARNING:** No `onUploadProgress` numeric progress bar; `cloudinaryReady` defaults `true` while `/uploads/status` is still loading or errored (`uploadStatus?.cloudinaryConfigured !== false`); no explicit "Remove / Clear Image" button; re-uploading replaces frontend state without cleaning up previously uploaded-but-unsaved Cloudinary assets.
+
+12. **Authorization & IDOR Vulnerabilities — `FAIL`:**
+    - **FAIL (Critical Cross-Tenant IDOR Deletion):** Controllers store client-supplied `publicId` values without verifying ownership or FoodWeb folder ownership. User A can save User B's `publicId` on User A's dish/profile/logo, then replace or delete User A's record — triggering `deleteImage(oldPublicId)` and **deleting User B's production Cloudinary asset**.
+    - **FAIL (Unsafe URL Schemes):** [userController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/userController.js#L16) (`profileImage.url`) and [supportController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/supportController.js#L22) (`attachments[].url`) use `z.string().url()` instead of `https?://` checks, permitting dangerous schemes like `javascript:`.
+
+13. **Temporary File & Memory Management — `PASS` (with `WARNING`):**
+    - **PASS:** [upload.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/middleware/upload.js#L7-L22) uses `multer.memoryStorage()` (`5 MB` limit), leaving zero temporary files on Render disk.
+    - **WARNING:** Multiple concurrent `5 MB` uploads could pressure Render memory unless throttled with a dedicated upload rate limiter, `files: 1` limit, and upload-stream timeouts.
+
+14. **Production Configuration Requirements — `FAIL` (Not Yet Ready):**
+    - Required Render environment variables: `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` (never expose `API_KEY`/`API_SECRET` to Vercel/client).
+    - Because of the **FAIL** findings above (spoofed MIME bypass, cross-tenant `publicId` deletion IDOR, pre-save image destruction, public KYC storage, unsafe `javascript:` URL validation in profile/support, and unthrottled upload access), **Cloudinary should NOT be enabled in production until fixes are implemented.**
+
+### Recommended Fixes (Priority Order)
+1. **Priority 1 (Critical Security):** Validate image magic bytes (JPEG/PNG/WebP buffer signatures) server-side in `upload.js`/`uploadController.js`, enforce strict `publicId` ownership/tenant prefix checks (ideally scoping `publicId` to `user._id` or tracking issued upload ownership), and restrict `profileImage`/`support` URLs to `http(s)://`.
+2. **Priority 1 (KYC Privacy):** Store delivery partner KYC documents in authenticated/private Cloudinary mode (`type: 'authenticated'` or `'private'`, short-lived signed delivery URLs for Admin/owner only) and add `deleteImage()` cleanup when KYC documents are removed/replaced.
+3. **Priority 2 (Data Integrity):** Move `deleteImage(oldPublicId)` strictly *after* `await *.save()` commits across `menuController`, `restaurantController`, and `userController`, and delete previous images when fields are cleared (`publicId: ''`).
+4. **Priority 2 (RBAC, Rate Limiting & Folders):** Restrict `ALLOWED_FOLDERS` by user role (`foodweb/menu`, `foodweb/logos`, `foodweb/banners` -> `RESTAURANT`/`ADMIN`; `foodweb/kyc` -> `DELIVERY`; `foodweb/support` aligned with UI; `foodweb/avatars` -> any authenticated user), add a strict upload rate limiter (`e.g. 20 req / 15 min`), and add explicit upload timeout + sanitized error logging.
+5. **Priority 3 (UX & Cleanup):** Add numeric upload progress (`onUploadProgress`), explicit image-clear control, safe `cloudinaryReady === true` loading guard, and size-preset transformations (`avatars`/`logos` vs `banners`/`menu`).
+
+### Tests Needed (For Phase 11 Implementation)
+- Spoofed MIME file upload rejection (magic-byte check failing HTML/text/SVG disguised as `image/jpeg`).
+- Cross-tenant `publicId` IDOR rejection (User A attempting to inject/trigger deletion of User B's `publicId`).
+- Role-restricted folder enforcement (`CUSTOMER` blocked from `foodweb/menu`/`foodweb/logos`/`foodweb/kyc`).
+- Post-save deletion order (failed DB save preserves old image; clearing image deletes old `publicId`; delivery KYC doc removal deletes old Cloudinary asset).
+- Upload rate-limit enforcement, `userController`/`supportController` `javascript:` URL rejection, and frontend `ImageUploader` progress/loading/clear/error-recovery tests.
+
+---
+
+### Phase 10 Implementation & Verification Results (2026-12-08)
+
+> **Post-Fix Readiness Verdict:** **SAFE TO CONFIGURE IN PRODUCTION** (awaiting deployment approval and configuration of `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` on Render).
+
+#### Fixes Implemented
+1. **Asset Ownership & Cross-Tenant IDOR Protection (`UploadedAsset`, `assetService.js`, entity controllers):**
+   - Registered every uploaded asset (`publicId`, `folder`, `format`, `deliveryType`, `isPrivate`, `ownerId`, `ownerRole`, `restaurantId`, `entityType`, `entityId`) in MongoDB (`server/src/models/UploadedAsset.js`).
+   - Verified `publicId` ownership via `verifyOwnedAssetForEntity` across `menuController.js`, `restaurantController.js`, `userController.js`, `deliveryController.js`, and `supportController.js`, blocking cross-tenant `publicId` injection and unauthorized `DELETE /api/v1/uploads/image` calls (`403`).
+2. **Magic-Byte File Signature Validation (`upload.js`, `uploadController.js`):**
+   - Added `detectImageSignature` + `validateImageSignatureMiddleware` inspecting JPEG (`FF D8 FF`), PNG (`89 50 4E 47 ...`), and WebP (`RIFF....WEBP`) binary headers against the declared MIME type, keeping `multer.memoryStorage()`, `5 MB` max size, and `files: 1`. Availability check (`isCloudinaryConfigured()`) runs cleanly before binary inspection so unconfigured environments still return HTTP `503`.
+3. **Private Delivery KYC Storage & Signed Access (`cloudinaryService.js`, `assetService.js`, `deliveryController.js`, `adminController.js`, `authController.js`, `DeliveryPages.jsx`):**
+   - Routed delivery KYC document uploads to `folder="foodweb/kyc"` stored with Cloudinary `type: 'authenticated'` (`isPrivate: true`).
+   - Scrubbed permanent public KYC URLs from persistence, added short-lived signed download URLs (`generateSignedAssetUrl`) hydrated exclusively for the owning delivery partner (`authController.js`, `deliveryController.js`) and `ADMIN` (`adminController.js`), enforced `403` isolation on `GET /api/v1/uploads/kyc/signed-url`, and added cleanup for removed/replaced KYC documents.
+4. **Post-Save Asset Deletion & Multi-Reference Preservation:**
+   - Updated `menuController.js`, `restaurantController.js`, `userController.js`, and `deliveryController.js` to commit database updates before removing old assets (`safeDeleteAssetIfUnreferenced`), preserve existing images when DB writes fail, clean up old Cloudinary assets on explicit field clearing (`publicId: ''`), and avoid deleting assets still referenced via `isAssetStillReferenced`.
+5. **Role-Restricted Folders, Rate Limiting, EXIF Stripping & Hardened Error/Stream Handling:**
+   - Enforced `assertFolderAuthorizedForRole` (`CUSTOMER` blocked from restaurant/KYC folders; `foodweb/support` aligned with frontend support ticket uploads).
+   - Added `uploadRateLimiter` (`25` requests / 15 min per authenticated user/IP), per-folder transformation presets + `flags: 'strip_profile'`, `http(s)://` URL scheme validation on user avatars and support attachments, upload stream timeout (`15000ms`) with `destroy()` error cleanup, and sanitized `502`/`504` responses without leaking raw Cloudinary internals.
+6. **Frontend `ImageUploader` UX (`client/src/components/common/ImageUploader.jsx`):**
+   - Added Axios `onUploadProgress` numeric percentage indicator, explicit Clear button, strict `cloudinaryConfigured === true` readiness gating, status check retry control, and upload retry action on failure.
+
+#### Files Added & Modified (Uncommitted — Pending Deployment Approval)
+- **Backend New:** `server/src/models/UploadedAsset.js`, `server/src/services/assetService.js`, `server/tests/cloudinaryUploads.test.js`
+- **Backend Updated:** `server/src/services/cloudinaryService.js`, `server/src/middleware/upload.js`, `server/src/middleware/rateLimiter.js`, `server/src/routes/uploadRoutes.js`, `server/src/controllers/uploadController.js`, `server/src/controllers/menuController.js`, `server/src/controllers/restaurantController.js`, `server/src/controllers/userController.js`, `server/src/controllers/deliveryController.js`, `server/src/controllers/supportController.js`, `server/src/controllers/adminController.js`, `server/src/controllers/authController.js`, `server/tests/orderLifecycleAndSocket.test.js`
+- **Frontend New:** `client/src/test/cloudinaryUpload.test.jsx`
+- **Frontend Updated:** `client/src/components/common/ImageUploader.jsx`, `client/src/pages/delivery/DeliveryPages.jsx`
+
+#### Verification Results (Post-Edit & Final Focused Security Review)
+- **Backend Test Suite (`npm --workspace=server run test`):** `13/13` files passed, `60/60` tests passed (including `5/5` integration/security/recovery tests in `server/tests/cloudinaryUploads.test.js`).
+- **Frontend Test Suite (`npm --workspace=client run test`):** `8/8` files passed, `24/24` tests passed (including `2/2` component tests in `client/src/test/cloudinaryUpload.test.jsx`).
+- **Frontend Production Build (`npm --workspace=client run build`):** Passed (`dist/assets/index-Bz-EwbtZ.js` built cleanly in `19.59s`).
+- **Production Dependency Audits (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
+
+#### Final Focused Security Review Findings (3 Areas Audited & Verified)
+1. **Legacy KYC Privacy & Migration Strategy:**
+   - **API Isolation Verified:** Customer orders (`orderController.getOrderById`), restaurant orders (`restaurantOrderController`), delivery assignment APIs, and `GET /api/v1/admin/users` (`-deliveryProfile.documents`) never expose KYC documents. Only the owning delivery partner (`/auth/login`, `/auth/me`, `/delivery/profile`, `/uploads/kyc/signed-url`) and dedicated Admin KYC review (`GET /api/v1/admin/delivery-partners`) access delivery documents.
+   - **Legacy Limitation & Safe Migration Strategy:** Legacy documents saved prior to Phase 10 as URL-only records (`publicId: ''`) remain readable by direct public CDN link at the host level if previously uploaded as Cloudinary `type: 'upload'` or external HTTP(S) URLs. `hydrateSignedKycDocuments()` now marks them with `isLegacyPublicUrl: true` and `DeliveryPages.jsx` alerts partners to re-upload them privately. **Recommended migration once Cloudinary credentials are configured:** run a one-time idempotent script over `User.find({ role: 'DELIVERY', 'deliveryProfile.documents.publicId': '' })`, fetch/upload each asset to `folder: 'foodweb/kyc'` with `type: 'authenticated'`, create an `UploadedAsset` (`isPrivate: true`), replace `doc.publicId` + clear `doc.url = ''` in MongoDB, and destroy any old public Cloudinary resource.
+2. **Abandoned Upload Cleanup & Recovery:**
+   - Fixed `ImageUploader.jsx` `handleClear` and in-session replacement so clearing or superseding an uploaded `publicId` invokes `DELETE /api/v1/uploads/image` (`params` + `data`), while cleanly tolerating `404`/`409` on already-attached entities (which continue to clean up on parent entity Save).
+   - Fixed `uploadController.deleteUploadedAsset` to return HTTP `502` on transient Cloudinary destroy failure instead of `200`, keeping the `UploadedAsset` record intact for user Retry Delete (`ImageUploader.jsx`) or Admin `POST /api/v1/uploads/retry-cleanup`. Backend ownership (`403`) and multi-reference (`409`) checks prevent cross-user or in-use deletion.
+3. **Asset Registry Consistency:**
+   - Verified `UploadedAsset` creation on upload, entity binding (`MenuItem`, `Restaurant`, `User`, `SupportTicket`) after persistence, pre-delete `save()` guarantees (DB failure preserves prior assets), shared-reference preservation via `isAssetStillReferenced()`, and persistent failure telemetry (`cleanupFailed`, `cleanupAttempts`, `lastCleanupError`, `lastCleanupAt`) with Admin `POST /api/v1/uploads/retry-cleanup`.
+- **Git & Secret Scan:** Inspected `git status --short` and `git diff` across all modified files — zero `.env` files, private keys, or upstream credentials staged/included (`client/.env`, `client/.env.local`, `server/.env` remain gitignored). No commits, pushes, deploys, or production Cloudinary configurations were executed.

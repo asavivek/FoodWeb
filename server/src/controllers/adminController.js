@@ -31,6 +31,7 @@ import {
   assertValidOrderTransition,
   emitCommittedOrderLifecycle,
 } from '../services/orderLifecycleService.js';
+import { hydrateSignedKycDocuments } from '../services/assetService.js';
 
 export const updateAdminOrderStatusSchema = z.object({
   status: z.enum([
@@ -228,6 +229,7 @@ export const listUsers = asyncHandler(async (req, res) => {
   const limitNum = Math.min(50, Math.max(1, Number(limit) || 20));
   const [users, total] = await Promise.all([
     User.find(filter)
+      .select('-deliveryProfile.documents')
       .sort({ createdAt: -1 })
       .skip((pageNum - 1) * limitNum)
       .limit(limitNum),
@@ -356,7 +358,18 @@ export const listDeliveryPartners = asyncHandler(async (req, res) => {
   if (req.query.status) {
     filter['deliveryProfile.approvalStatus'] = req.query.status;
   }
-  const partners = await User.find(filter).sort({ createdAt: -1 });
+  const partnerDocs = await User.find(filter).sort({ createdAt: -1 });
+  const partners = await Promise.all(
+    partnerDocs.map(async (p) => {
+      const safe = p.toSafeJSON();
+      if (safe.deliveryProfile?.documents?.length) {
+        safe.deliveryProfile.documents = await hydrateSignedKycDocuments(
+          safe.deliveryProfile.documents
+        );
+      }
+      return safe;
+    })
+  );
   return sendSuccess(res, { message: 'Delivery partners fetched.', data: { partners } });
 });
 

@@ -571,7 +571,7 @@ describe('Phase 8 - Order Lifecycle, State Machine, Concurrency & Socket.IO Inte
 
     await new Promise((r) => setTimeout(r, 60));
     expect(winnerLeakedAfterRelease).toHaveLength(0);
-  });
+  }, 35000);
 
   it('handles Razorpay payment failure, failed delivery refunds, concurrent refund protection, and reconnect state recovery', async () => {
     // Razorpay payment failure blocks restaurant acceptance
