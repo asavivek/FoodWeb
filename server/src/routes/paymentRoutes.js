@@ -5,7 +5,9 @@ import {
   getPaymentConfigStatus,
   handleRazorpayWebhook,
   processRefund,
+  refundRequestSchema,
   refundSchema,
+  requestCustomerRefund,
   verifyPayment,
   verifyPaymentSchema,
 } from '../controllers/paymentController.js';
@@ -31,6 +33,13 @@ router.post(
   authorizeRoles(ROLES.CUSTOMER),
   validateRequest({ body: verifyPaymentSchema }),
   verifyPayment
+);
+router.post(
+  '/refund-request',
+  authenticateUser,
+  authorizeRoles(ROLES.CUSTOMER),
+  validateRequest({ body: refundRequestSchema }),
+  requestCustomerRefund
 );
 router.post(
   '/refund',

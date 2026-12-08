@@ -45,9 +45,14 @@ const paymentSchema = new mongoose.Schema(
     },
     paymentStatus: {
       type: String,
-      enum: ['CREATED', 'CAPTURED', 'FAILED', 'REFUND_PENDING', 'REFUNDED'],
+      enum: ['CREATED', 'CAPTURED', 'FAILED', 'REFUND_PENDING', 'PARTIALLY_REFUNDED', 'REFUNDED'],
       default: 'CREATED',
       index: true,
+    },
+    refundedAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
     },
     signatureVerified: {
       type: Boolean,
@@ -60,6 +65,10 @@ const paymentSchema = new mongoose.Schema(
     failureReason: {
       type: String,
       default: '',
+    },
+    processedWebhookIds: {
+      type: [String],
+      default: [],
     },
     rawEvent: {
       type: mongoose.Schema.Types.Mixed,

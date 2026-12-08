@@ -386,6 +386,7 @@ export function AdminPaymentsPage() {
 
 export function AdminRefundsPage() {
   const queryClient = useQueryClient();
+  const [partialAmounts, setPartialAmounts] = useState({});
   const { data: refunds = [] } = useQuery({
     queryKey: ['admin-refunds'],
     queryFn: async () => (await api.get('/admin/refunds')).data.data.refunds,
@@ -420,7 +421,12 @@ export function AdminRefundsPage() {
   }, [queryClient, socket]);
 
   const refundMutation = useMutation({
-    mutationFn: ({ refundId, action }) => api.post('/payments/refund', { refundId, action }),
+    mutationFn: ({ refundId, action, amount }) =>
+      api.post('/payments/refund', {
+        refundId,
+        action,
+        ...(amount ? { amount: Number(amount) } : {}),
+      }),
     onSuccess: () => {
       toast.success('Refund updated');
       queryClient.invalidateQueries({ queryKey: ['admin-refunds'] });
@@ -453,22 +459,42 @@ export function AdminRefundsPage() {
                 <td className="px-4 py-3"><StatusBadge status={r.status} /></td>
                 <td className="px-4 py-3 text-right space-x-2">
                   {r.status === 'PENDING' && (
-                    <>
+                    <div className="inline-flex flex-wrap items-center justify-end gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        max={r.amount}
+                        placeholder={`₹${r.amount}`}
+                        value={partialAmounts[r._id] ?? ''}
+                        onChange={(e) =>
+                          setPartialAmounts((prev) => ({ ...prev, [r._id]: e.target.value }))
+                        }
+                        className="w-24 rounded-lg border border-stone-200 px-2 py-1 text-xs"
+                        aria-label={`Refund amount for ${r.orderId?.orderNumber || r._id}`}
+                      />
                       <button
                         type="button"
-                        onClick={() => refundMutation.mutate({ refundId: r._id, action: 'APPROVE_PROCESS' })}
-                        className="btn-primary px-3 py-1 text-xs"
+                        disabled={refundMutation.isPending}
+                        onClick={() =>
+                          refundMutation.mutate({
+                            refundId: r._id,
+                            action: 'APPROVE_PROCESS',
+                            amount: partialAmounts[r._id] || undefined,
+                          })
+                        }
+                        className="btn-primary px-3 py-1 text-xs disabled:opacity-55"
                       >
                         Process Refund
                       </button>
                       <button
                         type="button"
+                        disabled={refundMutation.isPending}
                         onClick={() => refundMutation.mutate({ refundId: r._id, action: 'REJECT' })}
-                        className="btn-secondary px-3 py-1 text-xs text-danger"
+                        className="btn-secondary px-3 py-1 text-xs text-danger disabled:opacity-55"
                       >
                         Reject
                       </button>
-                    </>
+                    </div>
                   )}
                 </td>
               </tr>

@@ -6,23 +6,13 @@ import { MapPin, CreditCard, Banknote, ShieldCheck, ArrowRight, AlertTriangle } 
 import { api, getApiErrorMessage } from '../../services/api';
 import { useCartStore } from '../../store/cartStore';
 import { useAuthStore } from '../../store/authStore';
+import { launchRazorpayCheckoutForOrder } from '../../utils/razorpayCheckout';
 
 function generateIdempotencyKey() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
     return crypto.randomUUID();
   }
   return `fw-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function loadRazorpayScript() {
-  return new Promise((resolve) => {
-    if (window.Razorpay) return resolve(true);
-    const script = document.createElement('script');
-    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-    script.onload = () => resolve(true);
-    script.onerror = () => resolve(false);
-    document.body.appendChild(script);
-  });
 }
 
 export function CheckoutPage() {
@@ -34,6 +24,8 @@ export function CheckoutPage() {
   const [paymentMethod, setPaymentMethod] = useState('COD');
   const [specialInstructions, setSpecialInstructions] = useState('');
   const [placing, setPlacing] = useState(false);
+  const [pendingOnlineOrder, setPendingOnlineOrder] = useState(null);
+  const [paymentError, setPaymentError] = useState('');
   const [idempotencyKey, setIdempotencyKey] = useState(() => generateIdempotencyKey());
 
   const {
@@ -88,14 +80,18 @@ export function CheckoutPage() {
     }
 
     setPlacing(true);
+    setPaymentError('');
     try {
-      const orderRes = await api.post('/orders', {
-        addressId: selectedAddressId,
-        paymentMethod,
-        specialInstructions,
-        idempotencyKey,
-      });
-      const order = orderRes.data.data.order;
+      let order = pendingOnlineOrder;
+      if (!order) {
+        const orderRes = await api.post('/orders', {
+          addressId: selectedAddressId,
+          paymentMethod,
+          specialInstructions,
+          idempotencyKey,
+        });
+        order = orderRes.data.data.order;
+      }
 
       if (paymentMethod === 'COD') {
         await fetchCart();
@@ -104,59 +100,35 @@ export function CheckoutPage() {
         return;
       }
 
-      // Razorpay Flow
-      const loaded = await loadRazorpayScript();
-      if (!loaded) {
-        toast.error('Failed to load Razorpay Checkout SDK.');
-        navigate(`/account/orders/${order._id}`);
-        return;
-      }
-
-      const payOrderRes = await api.post('/payments/create-order', { orderId: order._id });
-      const { razorpayOrderId, amount, currency, keyId } = payOrderRes.data.data;
-
-      const options = {
-        key: keyId || import.meta.env.VITE_RAZORPAY_KEY_ID,
-        amount,
-        currency,
-        name: 'FoodWeb',
-        description: `Order ${order.orderNumber}`,
-        order_id: razorpayOrderId,
-        prefill: {
-          name: user?.name,
-          email: user?.email,
-          contact: user?.phone,
+      setPendingOnlineOrder(order);
+      await launchRazorpayCheckoutForOrder({
+        order,
+        user,
+        onVerifyingChange: (verifying) => setPlacing(verifying),
+        onSuccess: async (confirmedOrder) => {
+          setPendingOnlineOrder(null);
+          await fetchCart();
+          toast.success('Payment verified and order confirmed!');
+          navigate(
+            `/checkout/success?orderId=${confirmedOrder._id}&orderNumber=${confirmedOrder.orderNumber}`
+          );
         },
-        theme: { color: '#F15A24' },
-        handler: async (response) => {
-          try {
-            await api.post('/payments/verify', {
-              orderId: order._id,
-              razorpayOrderId: response.razorpay_order_id,
-              razorpayPaymentId: response.razorpay_payment_id,
-              razorpaySignature: response.razorpay_signature,
-            });
-            await fetchCart();
-            toast.success('Payment verified and order confirmed!');
-            navigate(`/checkout/success?orderId=${order._id}&orderNumber=${order.orderNumber}`);
-          } catch (verifyErr) {
-            toast.error(getApiErrorMessage(verifyErr, 'Payment verification failed'));
-            navigate(`/account/orders/${order._id}`);
-          }
+        onError: (msg) => {
+          setPaymentError(msg);
+          toast.error(msg);
+          setPlacing(false);
         },
-        modal: {
-          ondismiss: () => {
-            toast.error('Payment cancelled. You can retry from My Orders.');
-            navigate(`/account/orders/${order._id}`);
-          },
+        onDismiss: () => {
+          const msg = 'Payment was dismissed. You can retry payment now or from Order Details.';
+          setPaymentError(msg);
+          toast.error(msg);
+          setPlacing(false);
         },
-      };
-
-      const rzp = new window.Razorpay(options);
-      rzp.open();
+      });
     } catch (err) {
-      toast.error(getApiErrorMessage(err, 'Unable to place order'));
-    } finally {
+      const msg = getApiErrorMessage(err, 'Unable to place order');
+      setPaymentError(msg);
+      toast.error(msg);
       setPlacing(false);
     }
   };
@@ -346,13 +318,31 @@ export function CheckoutPage() {
               </div>
             )}
 
+            {(paymentError || pendingOnlineOrder) && (
+              <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-danger">
+                <p className="font-semibold">{paymentError || 'Online payment is pending.'}</p>
+                {pendingOnlineOrder && (
+                  <Link
+                    to={`/account/orders/${pendingOnlineOrder._id}`}
+                    className="mt-1 inline-block font-bold underline"
+                  >
+                    Go to Order {pendingOnlineOrder.orderNumber} Details
+                  </Link>
+                )}
+              </div>
+            )}
+
             <button
               type="button"
               disabled={placing || !selectedAddressId || hasUnavailableItems || belowMinOrder}
               onClick={handlePlaceOrder}
-              className="btn-primary mt-6 w-full py-3.5"
+              className="btn-primary mt-6 w-full py-3.5 disabled:opacity-55"
             >
-              {placing ? 'Processing...' : `Place Order • ₹${cart.total?.toFixed(2)}`}
+              {placing
+                ? 'Processing...'
+                : pendingOnlineOrder
+                  ? `Retry Payment • ₹${pendingOnlineOrder.total?.toFixed(2) || cart.total?.toFixed(2)}`
+                  : `Place Order • ₹${cart.total?.toFixed(2)}`}
               <ArrowRight className="h-4 w-4" />
             </button>
 

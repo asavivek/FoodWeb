@@ -17,6 +17,8 @@ const STATUS_STYLES = {
   OUT_FOR_DELIVERY: 'bg-sky-50 text-sky-700 border-sky-200',
   IN_PROGRESS: 'bg-blue-50 text-blue-700 border-blue-200',
   REFUND_PENDING: 'bg-amber-50 text-amber-700 border-amber-200',
+  PARTIALLY_REFUNDED: 'bg-amber-50 text-amber-700 border-amber-200',
+  PARTIALLY_PROCESSED: 'bg-amber-50 text-amber-700 border-amber-200',
 
   REJECTED: 'bg-red-50 text-red-700 border-red-200',
   SUSPENDED: 'bg-red-50 text-red-700 border-red-200',

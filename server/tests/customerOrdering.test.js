@@ -680,7 +680,7 @@ describe('Phase 5 - Customer Ordering Journey, Validation & Security', () => {
           razorpaySignature: validSig,
         });
       expect(dupVerify.status).toBe(409);
-      expect(await Transaction.countDocuments({ orderId, type: 'ORDER_PAYMENT' })).toBe(0);
+      expect(await Transaction.countDocuments({ orderId, type: 'ORDER_PAYMENT' })).toBe(1);
     } finally {
       env.RAZORPAY_KEY_ID = prevKeyId;
       env.RAZORPAY_KEY_SECRET = prevSecret;

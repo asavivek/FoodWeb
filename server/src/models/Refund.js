@@ -24,6 +24,16 @@ const refundSchema = new mongoose.Schema(
       required: true,
       min: 0,
     },
+    refundedAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    refundType: {
+      type: String,
+      enum: ['FULL', 'PARTIAL'],
+      default: 'FULL',
+    },
     reason: {
       type: String,
       required: true,
@@ -31,13 +41,26 @@ const refundSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['PENDING', 'APPROVED', 'PROCESSED', 'REJECTED'],
+      enum: ['PENDING', 'APPROVED', 'PARTIALLY_PROCESSED', 'PROCESSED', 'FAILED', 'REJECTED'],
       default: 'PENDING',
       index: true,
     },
     providerRefundId: {
       type: String,
       default: '',
+    },
+    partialRefunds: [
+      {
+        amount: { type: Number, required: true, min: 0 },
+        reason: { type: String, default: '' },
+        providerRefundId: { type: String, default: '' },
+        processedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+        processedAt: { type: Date, default: Date.now },
+      },
+    ],
+    processedWebhookIds: {
+      type: [String],
+      default: [],
     },
     processedBy: {
       type: mongoose.Schema.Types.ObjectId,

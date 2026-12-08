@@ -494,4 +494,56 @@
 
 ### Remaining Risks & Notes
 - **Multi-Instance Horizontal Scaling:** Current Socket.IO uses the built-in in-memory adapter (sufficient for single-instance Render web service); scaling to multiple backend replicas would require adding `@socket.io/redis-adapter`.
-- **Deployment Status:** Preparing commit and push to `main` for Render and Vercel deployments.
+- **Deployment Status:** Deployed to both **Render** and **Vercel** via `main` commit `9dcab0d`.
+
+### Phase 8 Production Deployment & Live Verification (2026-12-08)
+- **Git Commit & Push:** `9dcab0d` (`Phase 8: enforce order lifecycle state machine, harden Socket.IO auth/rooms, and add realtime reconnect recovery`) pushed to `origin/main` (`22` approved files; `client/.gitignore` excluded; zero `.env`, credential, or secret leaks).
+- **Frontend Deployment (Vercel):** Deployment `dpl_2zC7WGtNcZL6ZKdMDb5pTrryjaBY` (`READY`, production alias `https://foodweb-eight-chi.vercel.app`, deployment URL `https://foodweb-dvsvv0f3w-asavivek.vercel.app`). Verified `200 OK` on `/`, `/account/orders`, `/restaurant/orders`, `/delivery/active-order`, and `/admin/orders`.
+- **Backend Deployment (Render):** Auto-deployed commit `9dcab0d` to `https://foodweb-api-xf1o.onrender.com/api/v1` (`lastConnectedAt: 2026-12-08T02:41:01.670Z`).
+- **Live API, RBAC & Socket.IO Verification (Non-Destructive):**
+  - `GET /api/v1/health`: `200 OK`, `status: "OK"`, `database: "CONNECTED"` (`readyState: 1`, `reconnectCount: 0`, `environment: "production"`).
+  - Order APIs & RBAC: unauthenticated `GET /api/v1/orders` -> `401`; `CUSTOMER` login -> `200`, `GET /api/v1/orders` -> `200` (`0` orders), cross-role `GET /api/v1/restaurant/orders` -> `403`; `DELIVERY` login -> `200`, Phase 8 `POST /api/v1/delivery/orders/000000000000000000000000/fail` (`{ reason: "abc" }`) rejected at Zod validation (`400`, `"Failure reason must be at least 5 characters"`) before any DB mutation, followed by `/api/v1/auth/logout`.
+  - Live Socket.IO (`https://foodweb-api-xf1o.onrender.com`): unauthenticated socket rejected (`"Socket authentication required"`); `CUSTOMER` & `DELIVERY` tokens connected cleanly (`connected: true`); unauthorized/arbitrary `order:join` attempts returned `{ ok: false, error: "Invalid order ID" }` and `{ ok: false, error: "Order not found" }`. No production orders, payments, or refunds were created or modified.
+
+---
+
+## Phase 9 – Razorpay Payment Integration (Completed Locally)
+
+### Audit Findings
+1. **Service Caching & Verification Match Gaps:**
+   - [razorpayService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/razorpayService.js) cached a singleton `Razorpay` client without checking if `RAZORPAY_KEY_ID`/`RAZORPAY_KEY_SECRET` changed and did not validate currency (`INR`) or refund amounts strictly.
+   - `verifyPayment()` in [paymentController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/paymentController.js) allowed creating a fallback `Payment` record even when no matching server-created `(orderId, providerOrderId)` existed, lacked amount/currency/closed-order checks before marking `FAILED`, and `createPaymentOrder()` lacked `DELIVERY_FAILED` / `REFUND_PENDING` closure guards and concurrent in-flight deduplication.
+2. **Webhook Idempotency & Missing Refund Webhook Handlers:**
+   - `handleRazorpayWebhook()` handled `payment.captured` and `payment.failed` without validating webhook `amount`/`currency`, without creating an idempotent `ORDER_PAYMENT` `Transaction`, without queueing a refund if a late capture arrived after order cancellation, and without handling `refund.created` / `refund.processed` / `refund.failed` events.
+3. **Partial Refunds & Refund Cap Gaps:**
+   - [Payment.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Payment.js) and [Refund.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Refund.js) lacked `PARTIALLY_REFUNDED`, `refundedAmount`, and partial-refund audit history (`partialRefunds`), and there was no customer refund-request route or partial refund amount validation against `capturedAmount - refundedAmount`.
+4. **Frontend Retry Payment & Failure Handling Gaps:**
+   - [CheckoutPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/customer/CheckoutPage.jsx) did not attach `payment.failed` handlers or preserve an inline Retry Payment flow reusing the existing order (`idempotencyKey`), and [OrderDetailPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/customer/OrderDetailPage.jsx) lacked an online `Retry Payment` / `Complete Payment` trigger for eligible `FAILED`/`PENDING` Razorpay orders.
+
+### Fixes Implemented
+- **Razorpay Service, Config & Schema Hardening:**
+  - Updated [razorpayService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/razorpayService.js) with credential-aware client initialization, strict `INR` & `>= ₹1` validation on orders and refunds, timing-safe SHA-256 HMAC verification (`crypto.timingSafeEqual`), and safe `503` responses when keys are unconfigured.
+  - Updated [constants.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/utils/constants.js), [Payment.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Payment.js), and [Refund.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/Refund.js) with `PARTIALLY_REFUNDED`, `PARTIALLY_PROCESSED`, `FAILED`, `refundedAmount`, `refundType`, `partialRefunds`, and `processedWebhookIds` while keeping Phase 4 unique constraints (`Refund.orderId` & `Transaction { orderId, type }`) intact.
+- **Payment Creation, Signature Verification, Webhooks & Partial/Full Refunds:**
+  - Hardened [paymentController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/paymentController.js) & [paymentRoutes.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/routes/paymentRoutes.js):
+    - In-flight deduplication and reuse in `createPaymentOrder()`, rejecting closed/ineligible orders (`CANCELLED`, `RESTAURANT_REJECTED`, `DELIVERY_FAILED`, `REFUND_PENDING`, `REFUNDED`, `DELIVERED`) while permitting retry for `FAILED` payments.
+    - Strict `(orderId, providerOrderId)` existence, currency (`INR`), amount (`order.total`), replay protection (`providerPaymentId`), atomic conditional updates inside `runWithOptionalTransaction()`, and safe failure logging without exposing secrets.
+    - Idempotent `handleRazorpayWebhook()` for `payment.captured`, `payment.failed`, `refund.created`, `refund.processed`, and `refund.failed` using raw-body HMAC verification, `x-razorpay-event-id` deduplication, out-of-order protection, late-capture refund queueing, and idempotent `$setOnInsert` `Transaction` upserts.
+    - Added customer `POST /api/v1/payments/refund-request` (ownership + balance validation) and upgraded admin `POST /api/v1/payments/refund` to support both full and incremental partial refunds up to `capturedTotal - alreadyRefunded`.
+- **Frontend Checkout, Retry Payment & Admin Partial Refunds:**
+  - Extracted shared [razorpayCheckout.js](file:///d:/Full%20Stack%20Projects/Project%201/client/src/utils/razorpayCheckout.js) helper handling script loading, `create-order`, `verify`, `payment.failed`, and `modal.ondismiss`.
+  - Updated [CheckoutPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/customer/CheckoutPage.jsx), [OrderDetailPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/customer/OrderDetailPage.jsx), [StatusBadge.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/components/common/StatusBadge.jsx), and [AdminManagementPages.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/admin/AdminManagementPages.jsx) with in-page `Retry Payment`, loading locks, clear `PAID`/`FAILED`/`PARTIALLY_REFUNDED`/`REFUNDED` states, preserved COD checkout, and partial refund amount support.
+
+### Automated Verification Results
+- **Backend Suite (`npm --workspace=server run test`):** `12/12` files passed, `55/55` tests passed ([razorpayPayments.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/razorpayPayments.test.js) `4/4` covering missing credentials, mocked payment-order creation, invalid/valid signatures, retries, concurrent verification, idempotent/out-of-order webhooks, refund webhooks, partial + full refunds, capped refund amounts, duplicate refund locks, unauthorized attempts, and COD regression; updated [customerOrdering.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/customerOrdering.test.js#L683) for webhook idempotent `ORDER_PAYMENT` transaction logging and [orderLifecycleAndSocket.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/orderLifecycleAndSocket.test.js#L584-L597) to seed a matching `Payment` record before verifying).
+- **Frontend Suite (`npm --workspace=client run test`):** `7/7` files passed, `22/22` tests passed ([razorpayCheckout.test.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/test/razorpayCheckout.test.jsx) `2/2`).
+- **Frontend Production Build (`npm --workspace=client run build`):** Passed (`dist/assets/index-SsnKfJCT.js` built in `36.85s`).
+- **Dependency Audits (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
+
+### Configuration Requirements & Remaining Risks
+- **Required Environment Variables (not set in repo/production during audit):**
+  - Backend (Render): `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` (webhook endpoint `/api/v1/payments/webhook` subscribed to `payment.captured`, `payment.failed`, `refund.created`, `refund.processed`, `refund.failed`).
+  - Frontend (Vercel): optional fallback `VITE_RAZORPAY_KEY_ID` (public key ID is also returned safely by `GET /api/v1/payments/config-status`); **never** set `RAZORPAY_KEY_SECRET` or `RAZORPAY_WEBHOOK_SECRET` in frontend env.
+- **Remaining Risks & Notes:**
+  - **Gateway Unconfigured Until Supplied:** While `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` remain unset in Render, Razorpay Checkout stays safely disabled on frontend (`COD` remains fully operational) and payment routes return HTTP `503`.
+  - **Deployment Pending:** All Phase 9 changes are held locally pending user review and approval (no commit, push, deployment, or live credential changes performed).

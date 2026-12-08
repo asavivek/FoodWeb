@@ -584,6 +584,16 @@ describe('Phase 8 - Order Lifecycle, State Machine, Concurrency & Socket.IO Inte
       const setupFail = await seedOrderableSetup('rzpfail', PAYMENT_METHOD.RAZORPAY);
       const orderFailId = setupFail.order._id.toString();
 
+      await Payment.create({
+        orderId: setupFail.order._id,
+        customerId: setupFail.customer.user._id,
+        provider: 'RAZORPAY',
+        providerOrderId: 'order_rzp_1',
+        amount: setupFail.order.total,
+        currency: 'INR',
+        paymentStatus: 'CREATED',
+      });
+
       const badVerify = await request(app)
         .post('/api/v1/payments/verify')
         .set('Authorization', `Bearer ${setupFail.customer.token}`)

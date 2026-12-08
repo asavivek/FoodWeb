@@ -2,8 +2,10 @@ import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
-import { CheckCircle2, Phone, Star, XCircle } from 'lucide-react';
+import { CheckCircle2, CreditCard, Phone, Star, XCircle } from 'lucide-react';
 import { api, getApiErrorMessage } from '../../services/api';
+import { useAuthStore } from '../../store/authStore';
+import { launchRazorpayCheckoutForOrder } from '../../utils/razorpayCheckout';
 import {
   isFreshOrderEvent,
   markSocketEventProcessed,
@@ -24,12 +26,15 @@ const LIFECYCLE_STEPS = [
 
 export function OrderDetailPage() {
   const { id } = useParams();
+  const { user } = useAuthStore();
   const queryClient = useQueryClient();
   const [riderLocation, setRiderLocation] = useState(null);
   const [cancelReason, setCancelReason] = useState('');
   const [showCancelModal, setShowCancelModal] = useState(false);
   const [rating, setRating] = useState(5);
   const [comment, setComment] = useState('');
+  const [retryingPayment, setRetryingPayment] = useState(false);
+  const [paymentRetryError, setPaymentRetryError] = useState('');
 
   const { data: order, isLoading, isError, refetch } = useQuery({
     queryKey: ['order-detail', id],
@@ -135,6 +140,39 @@ export function OrderDetailPage() {
     onError: (err) => toast.error(getApiErrorMessage(err)),
   });
 
+  const handleRetryPayment = async () => {
+    if (!order || retryingPayment) return;
+    setRetryingPayment(true);
+    setPaymentRetryError('');
+    try {
+      await launchRazorpayCheckoutForOrder({
+        order,
+        user,
+        onVerifyingChange: (verifying) => setRetryingPayment(verifying),
+        onSuccess: async () => {
+          toast.success('Payment verified and confirmed!');
+          setRetryingPayment(false);
+          queryClient.invalidateQueries({ queryKey: ['order-detail', id] });
+        },
+        onError: (msg) => {
+          setPaymentRetryError(msg);
+          toast.error(msg);
+          setRetryingPayment(false);
+          queryClient.invalidateQueries({ queryKey: ['order-detail', id] });
+        },
+        onDismiss: () => {
+          setPaymentRetryError('Payment checkout dismissed. You can retry anytime.');
+          setRetryingPayment(false);
+        },
+      });
+    } catch (err) {
+      const msg = getApiErrorMessage(err, 'Unable to initiate payment.');
+      setPaymentRetryError(msg);
+      toast.error(msg);
+      setRetryingPayment(false);
+    }
+  };
+
   if (isLoading) return <div className="h-72 animate-pulse rounded-2xl bg-stone-200" />;
   if (isError) {
     return (
@@ -219,6 +257,7 @@ export function OrderDetailPage() {
             <span>
               {order.cancellationReason || order.rejectionReason || 'This order was closed.'}
               {order.paymentStatus === 'REFUND_PENDING' && ' • Refund is being processed.'}
+              {order.paymentStatus === 'PARTIALLY_REFUNDED' && ' • Partial refund processed.'}
               {order.paymentStatus === 'REFUNDED' && ' • Refund completed.'}
             </span>
           </div>
@@ -226,12 +265,38 @@ export function OrderDetailPage() {
 
         {!isTerminalNegative &&
           order.paymentMethod === 'RAZORPAY' &&
-          order.paymentStatus !== 'PAID' && (
-            <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-800">
-              Online payment status: <span className="font-bold">{order.paymentStatus}</span>. Once
-              Razorpay payment verification completes, your receipt updates automatically.
+          ['PENDING', 'FAILED'].includes(order.paymentStatus) && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-800">
+              <div>
+                <p>
+                  Online payment status: <span className="font-bold">{order.paymentStatus}</span>.
+                  Complete payment to confirm online receipt.
+                </p>
+                {paymentRetryError && (
+                  <p className="mt-1 font-semibold text-danger">{paymentRetryError}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={retryingPayment}
+                onClick={handleRetryPayment}
+                className="btn-primary px-3.5 py-2 text-xs disabled:opacity-55"
+              >
+                <CreditCard className="h-3.5 w-3.5" />
+                {retryingPayment
+                  ? 'Verifying...'
+                  : order.paymentStatus === 'FAILED'
+                    ? 'Retry Payment'
+                    : 'Complete Payment'}
+              </button>
             </div>
           )}
+
+        {order.paymentStatus === 'PARTIALLY_REFUNDED' && !isTerminalNegative && (
+          <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-800">
+            A partial refund has been processed for this order.
+          </div>
+        )}
       </div>
 
       {/* Live Delivery Map */}
