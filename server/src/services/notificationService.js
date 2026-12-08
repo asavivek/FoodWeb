@@ -1,6 +1,7 @@
 import { Notification } from '../models/Notification.js';
 import { emitToUser } from '../sockets/index.js';
 import { SOCKET_EVENTS } from '../utils/constants.js';
+import { escapeHtml, stripHeaderControlChars } from '../utils/html.js';
 import { sendEmail } from './emailService.js';
 
 export async function createNotification({
@@ -24,12 +25,16 @@ export async function createNotification({
   emitToUser(userId, SOCKET_EVENTS.NOTIFICATION_NEW, { notification });
 
   if (emailTo) {
-    // Fire-and-forget transactional email
+    const safeTitle = escapeHtml(title);
+    const safeMessage = escapeHtml(message);
+    const cleanSubject = stripHeaderControlChars(`FoodWeb — ${title}`);
+
+    // Fire-and-forget transactional email with sanitized HTML content
     sendEmail({
       to: emailTo,
-      subject: `FoodWeb — ${title}`,
-      text: message,
-      html: `<div style="font-family:sans-serif;padding:20px;"><h3 style="color:#F15A24;">${title}</h3><p>${message}</p></div>`,
+      subject: cleanSubject,
+      text: `${title}\n\n${message}`,
+      html: `<div style="font-family:sans-serif;padding:20px;"><h3 style="color:#F15A24;">${safeTitle}</h3><p>${safeMessage}</p></div>`,
     }).catch(() => {});
   }
 

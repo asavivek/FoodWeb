@@ -703,3 +703,95 @@
 - **Live Regression Checks:**
   - Customer login (`200`), cross-role RBAC isolation (`403` for Customer on `/restaurant/orders`, `/delivery/assignments`, `/admin/dashboard`), non-destructive store/COD order paths (`GET /restaurants` `200` `count=3`, `GET /orders` `200`, `GET /cart` `200`), and `GET /api/v1/payments/config-status` (`200`, `{ razorpayConfigured: false }`).
   - Cloudinary production credentials remain unconfigured; no legacy KYC migration or production asset cleanup/mutation was executed.
+
+---
+
+## Phase 11 – Email Notifications Audit (Audit Only)
+
+> **Audit Verdict:** **PARTIALLY IMPLEMENTED / NOT PRODUCTION-READY FOR RELIABLE TRANSACTIONAL DELIVERY** — Auth verification/reset and basic order placement hooks degrade safely while SMTP is unconfigured, but **HTML escaping gaps**, **forgot-password account enumeration**, **missing timeouts/retries/idempotency**, **missing order/payment/refund/support/security emails**, and **missing integration tests** must be addressed before configuring live SMTP credentials.
+
+### 1. Existing Implementation & Environment Status
+- **Provider & Transport:** `nodemailer@10.6.4` ([server/package.json](file:///d:/Full%20Stack%20Projects/Project%201/server/package.json#L28)) via [emailService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/emailService.js) using a singleton `transporter` cached in memory (`EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USER`, `EMAIL_PASSWORD`, `EMAIL_FROM`).
+- **Integration Points:**
+  - Direct emails (`await`): `sendVerificationEmail` (`register`, `resendVerification`) and `sendPasswordResetEmail` (`forgotPassword`) in [authController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/authController.js).
+  - Event notifications (`fire-and-forget`): `createNotification({ ..., emailTo = null })` in [notificationService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/notificationService.js), currently passing `emailTo` in **only 1 location** (`orderController.js` customer `Order Placed`).
+- **SMTP Configuration Status (Names Only, Values Never Exposed):**
+  - **Development:** `EMAIL_HOST`, `EMAIL_USER`, and `EMAIL_PASSWORD` are unset (`EMAIL_PORT` defaults `587`, `EMAIL_FROM` defaults `"FoodWeb <noreply@foodweb.app>"`, `CLIENT_URL` defaults `http://localhost:5173`).
+  - **Production ([render.yaml](file:///d:/Full%20Stack%20Projects/Project%201/render.yaml#L39-L48)):** `EMAIL_HOST`, `EMAIL_USER`, and `EMAIL_PASSWORD` are empty (`""`), so `isEmailConfigured()` safely evaluates `false`.
+- **Execution Mode & Failure Handling:** Auth endpoints block on `await sendEmail(...)` without Nodemailer timeouts; `notificationService.js` swallows rejections (`.catch(() => {})`) with zero retries, zero delivery logging, and zero outbox persistence.
+
+### 2. Working vs Missing Notification Coverage
+| # | Notification Scenario | Code Status | Connected to Event? | Recipient | On Delivery Failure |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Registration & email verification | `PARTIAL` | Yes (`register`, `resendVerification`) + `/verify-email` UI; no UI resend trigger; `isEmailVerified` unenforced | Registering user | Returns `{ sent: false }`; signup still succeeds |
+| 2 | Password reset | `PARTIAL` | Yes (`forgotPassword`, `resetPassword`) + UI routes | Requesting active user | Returns HTTP `200`; exposes `data.emailConfigured`/`emailSent` |
+| 3 | Order confirmation | `PARTIAL` | Yes (`createOrder` passes `emailTo`) — fires even on unpaid Razorpay orders; minimal 1-line body | Customer | Swallowed silently (`.catch(() => {})`) |
+| 4 | Payment success & failure | `MISSING` | `verifyPayment` creates in-app only (`emailTo` omitted); Razorpay webhooks trigger zero emails | Customer | Not triggered |
+| 5 | Restaurant receives new order | `MISSING` | `createOrder` notifies `restaurant.ownerId` in-app only (`emailTo` omitted) | Restaurant owner | Not triggered |
+| 6 | Restaurant accepts / rejects order | `MISSING` | `acceptOrder` / `rejectOrder` notify customer in-app only (`emailTo` omitted) | Customer | Not triggered |
+| 7 | Order preparing & ready for pickup | `MISSING` | `PREPARING` notifies customer in-app only; `READY_FOR_PICKUP` emits Socket.IO offer only | Customer / Riders | Not triggered |
+| 8 | Delivery partner assignment | `MISSING` | `acceptAssignment` notifies customer in-app only (`emailTo` omitted) | Customer / Rider | Not triggered |
+| 9 | Picked up & out for delivery | `MISSING` | `updateDeliveryOrderStatus` notifies customer in-app only (`emailTo` omitted) | Customer | Not triggered |
+| 10 | Order delivered | `MISSING` | `updateDeliveryOrderStatus` notifies customer in-app only (no itemized email receipt) | Customer | Not triggered |
+| 11 | Cancellation & refund updates | `MISSING` | Customer cancel, `DELIVERY_FAILED`, admin cancel, `processRefund`, & refund webhooks omit `emailTo` | Customer / Restaurant | Not triggered |
+| 12 | Support ticket updates | `MISSING` | `createTicket`, `replyToTicket`, and admin `updateAdminTicket` create zero notifications/emails | Customer / User | Not triggered |
+| 13 | Account & security notifications | `MISSING` | `changePassword`, `logoutAll`, `resetPassword` completion, user/restaurant suspension emit zero emails; partner approval/rejection is in-app only | Account owner / Partner | Not triggered |
+
+### 3. Security Findings
+- **High — Unescaped HTML Injection / Phishing in Email Bodies:** [emailService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/emailService.js#L59) and [notificationService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/notificationService.js#L32) interpolate `${user.name}`, `${title}`, and `${message}` directly into HTML without escaping (`& < > " '`), permitting forged HTML/links inside trusted FoodWeb-signed emails.
+- **High — User Enumeration via `forgotPassword` Response Shape:** [authController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/authController.js#L413-L446) returns `{ message: '... generated.' }` without `data` for nonexistent/suspended accounts vs `{ message: '... sent.', data: { emailConfigured, emailSent } }` for active accounts, allowing unauthenticated email enumeration.
+- **Medium — Per-Account Email Rate Limiting & Uninvalidated Reset Tokens:** `forgotPassword` and `resendVerification` share IP-based `sensitiveRateLimiter` (`15` req / 15m) with no per-email cooldown; `register` uses `authRateLimiter` (`25` req / 15m); `forgotPassword` does not invalidate prior unused `PasswordResetToken` rows for the user.
+- **Medium — Production `CLIENT_URL` & TLS Hardening:** `validateSecurityEnv()` in [env.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/config/env.js#L37-L49) does not validate `CLIENT_URL` format (HTTPS, no trailing slash); `emailService.js` sets `secure: EMAIL_PORT === 465` without explicit STARTTLS enforcement (`requireTLS`) or caller address validation inside `sendEmail`.
+- **Low — Missing Security Alert Emails & Token Entropy Consistency:** No security alert is sent on `changePassword`, `resetPassword`, or `logoutAll`; verification uses 24 bytes vs reset 32 bytes.
+
+### 4. Reliability & Template Findings
+- **Reliability Gaps:**
+  - No `connectionTimeout`, `greetingTimeout`, or `socketTimeout` on Nodemailer transporter (`auth` routes can hang waiting for dead SMTP sockets).
+  - No retry mechanism with exponential backoff + max retry cap, no `EmailLog` / outbox collection, no duplicate-delivery idempotency key (e.g. `(eventType, orderId, statusVersion)` or webhook retry guard), and no `transporter.verify()` readiness check or sanitized failure telemetry (`PII`-free logging).
+  - *Working Safeguard:* Sync `sendEmail()` and fire-and-forget `createNotification()` catch errors internally so SMTP failures do not roll back orders, payments, or status updates.
+- **Template Quality Gaps:**
+  - Generic 1-line `<p>${message}</p>` for notifications lacks itemized order/refund/support tables, direct CTA links, `<html lang="en">` / viewport meta / Outlook table wrappers, visible raw-URL fallback text inside HTML, branded footer (`support@foodweb.app`), and WCAG AA button contrast (`#FFFFFF` on `#F15A24` is ~3.1:1 vs `#C2410C` > 4.5:1).
+
+### 5. Test Coverage Gaps
+- **Existing Coverage:** [services.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/services.test.js#L11-L65) checks unconfigured SMTP fallback + mocked transport error; [auth.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/auth.test.js#L151-L182) exercises DB reset token only. Both run fully offline without real SMTP.
+- **Missing Tests:** Integration tests using `nodemailer.createTransport({ jsonTransport: true })` or transport spies covering HTML escaping, `/forgot-password` anti-enumeration identical responses, per-user cooldowns, retry backoff & retry limit enforcement, duplicate-event idempotency keys, order/payment/webhook/cancellation/refund/support/security email triggers, and non-blocking order/payment behavior when SMTP fails or times out.
+
+### 6. Required Environment Variables & Configuration Gaps
+- **Required Backend Variables (Render — Never Expose via `VITE_`):** `EMAIL_HOST`, `EMAIL_PORT` (`587` STARTTLS or `465` SSL), `EMAIL_USER`, `EMAIL_PASSWORD`, `EMAIL_FROM` (must match an SPF/DKIM-verified sender domain on the chosen SMTP provider — default `noreply@foodweb.app` will fail DMARC without domain verification), and `CLIENT_URL` (`https://foodweb-eight-chi.vercel.app`, trimmed of trailing slash).
+- **Safe Unconfigured Fallback:** Existing missing-SMTP behavior safely keeps auth, orders, and APIs running while `EMAIL_*` vars are empty.
+
+### 7. Recommended Implementation Order & Outstanding Risks
+1. **Security & Config Hardening:** Add strict HTML escaping utility, uniform `/forgot-password` responses (no `emailConfigured`/`emailSent` leak for active accounts), invalidate prior reset tokens, add per-email resend cooldown, enforce Nodemailer timeouts + `EMAIL_FROM`/`CLIENT_URL` validation.
+2. **Reliable Delivery Engine (`EmailLog` + Retries + Idempotency):** Introduce bounded retry helper (`attempts <= 3` with backoff) + idempotency `dedupeKey` persistence to prevent duplicate order/payment/webhook emails and track failure state without PII/secret leakage, executing asynchronously so HTTP handlers stay fast.
+3. **Branded Responsive Templates:** Create shared XSS-safe base layout (`<meta>`, table layout, accessible `#C2410C` CTA contrast, text fallback, itemized order/refund/support/security blocks).
+4. **Full Event Wiring & UI Polish:** Wire `emailTo` (only after payment capture or COD confirmation for orders) across order acceptance/rejection/ready/delivery/cancellation, payment success/failure webhooks, refunds, support ticket replies, partner approval/suspension, security password/logout alerts, and optional frontend Resend Verification UI.
+5. **Comprehensive Offline Test Suite:** Add full Vitest coverage with Nodemailer JSON/mock transport.
+- **Outstanding Risks:** Deliverability in production requires SPF/DKIM/DMARC DNS records matching `EMAIL_FROM`; Render Free tier sleeps after 15 minutes of inactivity, meaning asynchronous email queues relying purely on in-memory `setTimeout` retries can be lost on spin-down unless persisted in MongoDB.
+
+---
+
+### Phase 11 Stage 1 Implementation & Verification Results (2026-12-08)
+
+> **Stage 1 Status:** **COMPLETE (Local Verification Passed — Uncommitted, Pending Review & Stage 2 Approval)**  
+> **SMTP Configuration:** **Unconfigured** (`EMAIL_HOST`, `EMAIL_USER`, `EMAIL_PASSWORD` remain unset; zero real emails sent).
+
+#### Security & Validation Fixes Implemented (Including Post-Review Hardening)
+1. **HTML, URL & Header Injection Protection ([html.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/utils/html.js), [emailService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/emailService.js), [notificationService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/notificationService.js)):**
+   - Added `escapeHtml()` (`& < > " '`), `stripHeaderControlChars()` (`\r \n \0`), and standalone `sanitizeEmailUrl()` validating dynamic links independently of `escapeHtml()` (rejecting `javascript:`, `data:`, `vbscript:`, `file:`, malformed URLs, control chars, and non-HTTPS production links while permitting `http://localhost` only in non-production). Escaped URLs and dynamic names, titles, and messages across all HTML email templates.
+2. **Account Enumeration Parity ([authController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/authController.js)):**
+   - Unified `forgotPassword` responses (`FORGOT_PASSWORD_PUBLIC_RESPONSE`) so active, nonexistent, suspended, and cooldown-throttled emails return the exact same HTTP `200`, message, and `data: null` payload without revealing account or SMTP state.
+3. **Reset Token Invalidation & Transactional Single-Use Consumption ([PasswordResetToken.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/PasswordResetToken.js), `authController.js`):**
+   - Issuing a new reset token atomically invalidates prior unused tokens for the account (`invalidatedAt`). `resetPassword` wraps token consumption (`findOneAndUpdate({ usedAt: null, invalidatedAt: null, expiresAt: { $gt: now } })`) and `User.save()` (password update + `refreshTokens = []`) inside `runWithOptionalTransaction()` with standalone fallback compensation so failed DB saves never burn valid reset tokens.
+4. **Keyed-HMAC Atomic Per-Email Cooldowns ([EmailCooldown.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/EmailCooldown.js), [cooldownService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/cooldownService.js), `.env.example`):**
+   - Added `claimEmailCooldown` and `seedEmailCooldown` (`EMAIL_COOLDOWN_SECONDS`, default `60s`) keyed by `{ action, emailHash }` using **HMAC-SHA256** (`crypto.createHmac('sha256', env.COOKIE_SECRET)` on `email-cooldown:<normalizedEmail>`, failing safely if `COOKIE_SECRET` is unset in production; no plaintext emails persisted, TTL auto-cleanup). Blocks concurrent bypasses while keeping signup operational and returning `429` (`Retry-After`) only on authenticated `resendVerification`.
+5. **SMTP Transport Hardening (`emailService.js`):**
+   - Enforced bounded timeouts (`connectionTimeout: 10000`, `greetingTimeout: 10000`, `socketTimeout: 15000`), TLS (`secure: true` on port `465`, `requireTLS: true` + `TLSv1.2` on port `587`), production guards rejecting port `25` and `localhost` hosts, strict sender/recipient validation (`validateEmailAddressHeader`), preserved unconfigured fallback, and sanitized `sanitizeSmtpError()` scrubbing passwords, usernames, `env.EMAIL_HOST`, email addresses, `smtp://` URIs, IPs, `AUTH` tokens, and stack lines.
+6. **`CLIENT_URL` Validation ([env.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/config/env.js)):**
+   - Added `normalizeAndValidateClientUrl` and `getPrimaryClientUrl` normalizing trailing slashes consistently, permitting `http://localhost` only outside production, rejecting malformed or unsafe schemes, and enforcing HTTPS non-localhost `CLIENT_URL` in `validateSecurityEnv()` without printing env values.
+
+#### Verification Results (Post-Edit)
+- **Stage 1 Email Security Suite (`server/tests/emailSecurity.test.js`):** `6/6` tests passed offline using Nodemailer `jsonTransport` & mocked error transport (covering HTML escaping, `sanitizeEmailUrl`, HMAC cooldown keys, cooldown parity across states, transactional reset rollback on `user.save()` failure, `verifyEmail` replay/expiry, timeouts/TLS, and `EMAIL_HOST`/recipient redaction).
+- **Full Backend Test Suite (`npm --workspace=server run test`):** `14/14` files passed, `66/66` tests passed.
+- **Frontend Test Suite (`npm --workspace=client run test`):** `8/8` files passed, `24/24` tests passed (no client files modified in Stage 1; build unaffected).
+- **Production Dependency Audits (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
+- **Remaining Stage 2+ Work / Limitations:** Reliable persistent retry queue / `EmailLog` + idempotency deduplication, responsive branded order/refund/support HTML templates, full controller event wiring (payments, webhooks, restaurant/delivery milestones, support replies, security alerts), and live SMTP delivery tests remain scheduled for Stage 2+.

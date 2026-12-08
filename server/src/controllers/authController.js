@@ -15,6 +15,9 @@ import {
   verifyRefreshToken,
 } from '../utils/jwt.js';
 import { sendPasswordResetEmail, sendVerificationEmail } from '../services/emailService.js';
+import { claimEmailCooldown, seedEmailCooldown } from '../services/cooldownService.js';
+import { env } from '../config/env.js';
+import { runWithOptionalTransaction } from '../config/db.js';
 import { recordActivity } from '../services/activityLogService.js';
 import { hydrateSignedKycDocuments } from '../services/assetService.js';
 
@@ -103,6 +106,7 @@ export const register = asyncHandler(async (req, res) => {
   }
 
   const emailResult = await sendVerificationEmail(user, rawVerifyToken);
+  await seedEmailCooldown('EMAIL_VERIFICATION', user.email).catch(() => {});
   setAuthCookies(res, accessToken, refreshToken);
 
   await recordActivity({
@@ -391,6 +395,12 @@ export const resendVerification = asyncHandler(async (req, res) => {
     });
   }
 
+  const cooldown = await claimEmailCooldown('EMAIL_VERIFICATION', user.email);
+  if (!cooldown.allowed) {
+    res.set('Retry-After', String(cooldown.retryAfterSeconds));
+    throw new ApiError(429, 'Please wait before requesting another verification email.');
+  }
+
   const rawVerifyToken = generateSecureRandomToken(24);
   user.emailVerificationTokenHash = hashToken(rawVerifyToken);
   user.emailVerificationExpires = new Date(Date.now() + 24 * 60 * 60 * 1000);
@@ -406,72 +416,111 @@ export const resendVerification = asyncHandler(async (req, res) => {
   });
 });
 
-export const forgotPassword = asyncHandler(async (req, res) => {
-  const { email } = req.body;
-  const user = await User.findOne({ email });
+const FORGOT_PASSWORD_PUBLIC_RESPONSE = {
+  statusCode: 200,
+  message: 'If an active account with that email exists, password reset instructions have been processed.',
+};
 
-  // Always return a generic response to prevent account enumeration
-  if (!user || user.accountStatus === ACCOUNT_STATUS.SUSPENDED) {
-    return sendSuccess(res, {
-      statusCode: 200,
-      message: 'If an account with that email exists, a password reset link has been generated.',
-    });
+export const forgotPassword = asyncHandler(async (req, res) => {
+  const normalizedEmail = String(req.body.email || '').trim().toLowerCase();
+
+  // Enforce per-email cooldown for ALL addresses identically before querying/acting (prevents enumeration)
+  const cooldown = await claimEmailCooldown('PASSWORD_RESET', normalizedEmail);
+  if (!cooldown.allowed) {
+    return sendSuccess(res, FORGOT_PASSWORD_PUBLIC_RESPONSE);
   }
 
-  const rawToken = generateSecureRandomToken(32);
-  await PasswordResetToken.create({
-    userId: user._id,
-    tokenHash: hashToken(rawToken),
-    expiresAt: new Date(Date.now() + 30 * 60 * 1000),
-  });
+  const user = await User.findOne({ email: normalizedEmail });
 
-  const emailResult = await sendPasswordResetEmail(user, rawToken);
+  // Return identical public response for nonexistent and suspended accounts
+  if (!user || user.accountStatus === ACCOUNT_STATUS.SUSPENDED) {
+    return sendSuccess(res, FORGOT_PASSWORD_PUBLIC_RESPONSE);
+  }
 
-  await recordActivity({
-    actorId: user._id,
-    actorRole: user.role,
-    action: 'PASSWORD_RESET_REQUESTED',
-    targetType: 'User',
-    targetId: user._id,
-    req,
-  });
+  try {
+    // Invalidate any previously issued unused reset tokens for this account
+    await PasswordResetToken.updateMany(
+      { userId: user._id, usedAt: null, invalidatedAt: null },
+      { $set: { invalidatedAt: new Date() } }
+    );
 
-  return sendSuccess(res, {
-    statusCode: 200,
-    message: 'If an account with that email exists, a password reset link has been sent.',
-    data: {
-      emailConfigured: emailResult.configured,
-      emailSent: emailResult.sent,
-    },
-  });
+    const rawToken = generateSecureRandomToken(32);
+    await PasswordResetToken.create({
+      userId: user._id,
+      tokenHash: hashToken(rawToken),
+      expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+    });
+
+    const emailResult = await sendPasswordResetEmail(user, rawToken);
+    if (!emailResult.sent && emailResult.configured && env.NODE_ENV !== 'test') {
+      console.warn('[AuthEmailWarning] Password reset email failed to send', {
+        userId: user._id.toString(),
+      });
+    }
+
+    await recordActivity({
+      actorId: user._id,
+      actorRole: user.role,
+      action: 'PASSWORD_RESET_REQUESTED',
+      targetType: 'User',
+      targetId: user._id,
+      req,
+    });
+  } catch (err) {
+    if (env.NODE_ENV !== 'test') {
+      console.error('[AuthEmailError] Failed processing password reset request', {
+        code: err?.code || 'INTERNAL',
+      });
+    }
+  }
+
+  return sendSuccess(res, FORGOT_PASSWORD_PUBLIC_RESPONSE);
 });
 
 export const resetPassword = asyncHandler(async (req, res) => {
   const { email, token, password } = req.body;
-
-  const user = await User.findOne({ email }).select('+refreshTokens');
-  if (!user || user.accountStatus === ACCOUNT_STATUS.SUSPENDED) {
-    throw new ApiError(400, 'Invalid or expired password reset request.');
-  }
-
+  const claimedAt = new Date();
   const tokenHash = hashToken(token);
-  const resetRecord = await PasswordResetToken.findOne({
-    userId: user._id,
-    tokenHash,
-    usedAt: null,
-    expiresAt: { $gt: new Date() },
+
+  const user = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const targetUser = await User.findOne({ email }, null, sessionOpts).select('+refreshTokens');
+    if (!targetUser || targetUser.accountStatus === ACCOUNT_STATUS.SUSPENDED) {
+      throw new ApiError(400, 'Invalid or expired password reset request.');
+    }
+
+    const resetRecord = await PasswordResetToken.findOneAndUpdate(
+      {
+        userId: targetUser._id,
+        tokenHash,
+        usedAt: null,
+        invalidatedAt: null,
+        expiresAt: { $gt: claimedAt },
+      },
+      { $set: { usedAt: claimedAt } },
+      { new: true, ...sessionOpts }
+    );
+
+    if (!resetRecord) {
+      throw new ApiError(400, 'Invalid or expired password reset token.');
+    }
+
+    try {
+      targetUser.password = password;
+      targetUser.refreshTokens = []; // Revoke all active sessions on password reset
+      await targetUser.save(sessionOpts);
+    } catch (saveErr) {
+      if (!session) {
+        await PasswordResetToken.updateOne(
+          { _id: resetRecord._id, usedAt: claimedAt },
+          { $set: { usedAt: null } }
+        ).catch(() => {});
+      }
+      throw saveErr;
+    }
+
+    return targetUser;
   });
-
-  if (!resetRecord) {
-    throw new ApiError(400, 'Invalid or expired password reset token.');
-  }
-
-  user.password = password;
-  user.refreshTokens = []; // Revoke all active sessions on password reset
-  await user.save();
-
-  resetRecord.usedAt = new Date();
-  await resetRecord.save();
 
   await recordActivity({
     actorId: user._id,

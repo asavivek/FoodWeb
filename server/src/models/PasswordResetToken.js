@@ -23,10 +23,16 @@ const passwordResetTokenSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    invalidatedAt: {
+      type: Date,
+      default: null,
+    },
   },
   {
     timestamps: true,
   }
 );
+
+passwordResetTokenSchema.index({ userId: 1, usedAt: 1, invalidatedAt: 1 });
 
 export const PasswordResetToken = mongoose.model('PasswordResetToken', passwordResetTokenSchema);
