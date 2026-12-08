@@ -680,3 +680,26 @@
 3. **Asset Registry Consistency:**
    - Verified `UploadedAsset` creation on upload, entity binding (`MenuItem`, `Restaurant`, `User`, `SupportTicket`) after persistence, pre-delete `save()` guarantees (DB failure preserves prior assets), shared-reference preservation via `isAssetStillReferenced()`, and persistent failure telemetry (`cleanupFailed`, `cleanupAttempts`, `lastCleanupError`, `lastCleanupAt`) with Admin `POST /api/v1/uploads/retry-cleanup`.
 - **Git & Secret Scan:** Inspected `git status --short` and `git diff` across all modified files — zero `.env` files, private keys, or upstream credentials staged/included (`client/.env`, `client/.env.local`, `server/.env` remain gitignored). No commits, pushes, deploys, or production Cloudinary configurations were executed.
+
+---
+
+### Phase 10 Production Deployment & Live Verification (2026-12-08)
+
+- **Deployed Git Commit:** `04acbbc` (`04acbbc5ef6a9043f5fe7e8377c9f58567791338` on `origin/main`)
+- **Backend Deployment (Render):** Auto-deployed commit `04acbbc` to `https://foodweb-api-xf1o.onrender.com/api/v1` (`lastConnectedAt: 2026-12-08T09:52:35.463Z`).
+- **Frontend Deployment (Vercel):** Deployment `dpl_8akNM6mjCpRxDFAgyiTjYyAEcZbf` (`READY`, URL `https://foodweb-4341ozg5c-asavivek.vercel.app`, production alias `https://foodweb-eight-chi.vercel.app`, bundle `index-DNPWF68P.js`).
+- **Live Backend Security & Upload Probes (Non-Destructive, Cloudinary Unconfigured):**
+  - `GET /api/v1/health`: `200 OK`, `status: "OK"`, `database: "CONNECTED"` (`readyState: 1`, `reconnectCount: 0`, `environment: "production"`).
+  - Unauthenticated requests: `GET /api/v1/uploads/status`, `POST /api/v1/uploads/image`, `DELETE /api/v1/uploads/image`, `GET /api/v1/uploads/kyc/signed-url`, and `POST /api/v1/uploads/retry-cleanup` all returned `401`.
+  - Authenticated `CUSTOMER` session (`200` login, `200` logout):
+    - `GET /api/v1/uploads/status`: `200 OK`, `{ cloudinaryConfigured: false }`.
+    - `POST /api/v1/uploads/image` (valid JPEG header/MIME probe): `503`, `"Cloudinary is not configured in this environment."`.
+    - `GET /api/v1/uploads/kyc/signed-url`: `400` (`publicId` required) / `404` (`nonexistent_probe`).
+    - `DELETE /api/v1/uploads/image`: `404` (`nonexistent_probe`, leaving production assets untouched).
+    - `POST /api/v1/uploads/retry-cleanup`: rejected with `403` (`"Access denied. Required role: ADMIN."`, no cleanup job executed).
+- **Live Frontend Verification:**
+  - HTTP `200 OK` (`FoodWeb`, `index-DNPWF68P.js`) on `/`, `/checkout`, `/account/profile`, `/restaurant/dashboard`, `/delivery/dashboard`, `/admin`, and `/admin/dashboard`.
+  - Browser verification across `/`, `/checkout`, `/account/profile`, `/restaurant/dashboard`, `/delivery/dashboard`, and `/admin` confirmed clean homepage hydration (`3` restaurants, `8` dish cards) and `/login` protection redirects with `0` uncaught JavaScript console or page errors.
+- **Live Regression Checks:**
+  - Customer login (`200`), cross-role RBAC isolation (`403` for Customer on `/restaurant/orders`, `/delivery/assignments`, `/admin/dashboard`), non-destructive store/COD order paths (`GET /restaurants` `200` `count=3`, `GET /orders` `200`, `GET /cart` `200`), and `GET /api/v1/payments/config-status` (`200`, `{ razorpayConfigured: false }`).
+  - Cloudinary production credentials remain unconfigured; no legacy KYC migration or production asset cleanup/mutation was executed.
