@@ -546,4 +546,14 @@
   - Frontend (Vercel): optional fallback `VITE_RAZORPAY_KEY_ID` (public key ID is also returned safely by `GET /api/v1/payments/config-status`); **never** set `RAZORPAY_KEY_SECRET` or `RAZORPAY_WEBHOOK_SECRET` in frontend env.
 - **Remaining Risks & Notes:**
   - **Gateway Unconfigured Until Supplied:** While `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` remain unset in Render, Razorpay Checkout stays safely disabled on frontend (`COD` remains fully operational) and payment routes return HTTP `503`.
-  - **Deployment Pending:** All Phase 9 changes are held locally pending user review and approval (no commit, push, deployment, or live credential changes performed).
+  - **Deployment Status:** Deployed to both **Render** and **Vercel** via `main` commit `0a67a88`.
+
+### Phase 9 Production Deployment & Live Verification (2026-12-08)
+- **Git Commit & Push:** `0a67a88` (`Phase 9: harden Razorpay payment flow, idempotent webhooks, partial/full refunds, and retry UI`) pushed to `origin/main` (`16` approved files; `client/.gitignore` excluded; zero `.env`, API key, or secret leaks). Included final concurrency guard hardening on partial refunds (`inFlightOrderRefunds` locked on `targetOrderId` + atomic `Payment` balance filter) and recovery verification on late-captured cancelled orders.
+- **Frontend Deployment (Vercel):** Deployment `dpl_85iuvYyyQah9MuF8xAHqaNj5UVCG` (`READY`, production alias `https://foodweb-eight-chi.vercel.app`, deployment URL `https://foodweb-aanmz15r3-asavivek.vercel.app`). Verified `200 OK` on `/`, `/checkout`, `/account/orders`, and `/admin/refunds`.
+- **Backend Deployment (Render):** Auto-deployed commit `0a67a88` to `https://foodweb-api-xf1o.onrender.com/api/v1` (`lastConnectedAt: 2026-12-08T09:08:33.646Z`).
+- **Live Non-Destructive API & Payment Security Verification:**
+  - `GET /api/v1/health`: `200 OK`, `status: "OK"`, `database: "CONNECTED"` (`readyState: 1`, `reconnectCount: 0`, `environment: "production"`).
+  - `GET /api/v1/payments/config-status`: `200 OK`, `{ razorpayConfigured: false, keyId: "", currency: "INR" }` (confirms Razorpay remains safely disabled without exposing secrets).
+  - Unauthenticated endpoint protection: `POST /api/v1/payments/create-order`, `/verify`, `/refund-request`, and `/refund` all returned `401`; `POST /api/v1/payments/webhook` with unconfigured webhook secret returned safe `503` (`"RAZORPAY_WEBHOOK_SECRET is not configured."`).
+  - Authenticated `CUSTOMER` session (`200` login, `200` logout): `POST /api/v1/payments/refund` rejected with `403` (`"Access denied. Required role: ADMIN."`), `POST /api/v1/payments/create-order` and `/verify` returned safe `503` (`"Online payment is unavailable because Razorpay credentials are not configured."` / verification unavailable), and `POST /api/v1/payments/refund-request` (`{ reason: "ab" }`) rejected at Zod validation (`400`, `"Refund reason is required"`). No real payments, refunds, credentials, or order data were touched.
