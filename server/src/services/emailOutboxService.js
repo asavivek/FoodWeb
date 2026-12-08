@@ -7,7 +7,7 @@ import {
   isOutboxEncryptionConfigured,
   validateEmailEncryptionKey,
 } from '../utils/cryptoBox.js';
-import { escapeHtml, stripHeaderControlChars } from '../utils/html.js';
+import { stripHeaderControlChars } from '../utils/html.js';
 import {
   isEmailConfigured,
   renderPasswordResetEmail,
@@ -16,6 +16,7 @@ import {
   sendEmail,
   validateEmailAddressHeader,
 } from './emailService.js';
+import { renderEmailTemplate } from './emailTemplates.js';
 
 export const DEFAULT_MAX_ATTEMPTS = 3;
 export const DEFAULT_RETRY_BACKOFF_MS = [60 * 1000, 5 * 60 * 1000];
@@ -25,37 +26,52 @@ export const DEFAULT_POLL_INTERVAL_MS = 15 * 1000;
 
 const SENSITIVE_TEMPLATE_KEYS = new Set(['VERIFY_EMAIL', 'PASSWORD_RESET']);
 
-const ALLOWED_TEMPLATE_DATA_KEYS = new Set([
-  'title',
-  'message',
-  'category',
-  'orderId',
-  'orderNumber',
-  'restaurantName',
-  'total',
-  'paymentMethod',
-  'paymentStatus',
-  'orderStatus',
-  'refundAmount',
-  'ticketNumber',
-  'reason',
-]);
+const TEMPLATE_DATA_RULES = Object.freeze({
+  title: { type: 'string', maxLen: 200 },
+  message: { type: 'string', maxLen: 1000 },
+  category: { type: 'string', maxLen: 80 },
+  orderId: { type: 'string', maxLen: 100 },
+  orderNumber: { type: 'string', maxLen: 100 },
+  restaurantName: { type: 'string', maxLen: 200 },
+  total: { type: 'number', min: 0 },
+  paymentMethod: { type: 'string', maxLen: 60 },
+  paymentStatus: { type: 'string', maxLen: 60 },
+  orderStatus: { type: 'string', maxLen: 60 },
+  refundAmount: { type: 'number', min: 0 },
+  ticketNumber: { type: 'string', maxLen: 100 },
+  ticketStatus: { type: 'string', maxLen: 60 },
+  approvalStatus: { type: 'string', maxLen: 60 },
+  accountStatus: { type: 'string', maxLen: 60 },
+  eventType: { type: 'string', maxLen: 80 },
+  reason: { type: 'string', maxLen: 1000 },
+  ctaPath: { type: 'string', maxLen: 240 },
+  ctaLabel: { type: 'string', maxLen: 60 },
+});
+
+export const ALLOWED_TEMPLATE_DATA_KEYS = new Set(Object.keys(TEMPLATE_DATA_RULES));
 
 let pollTimer = null;
 let activeProcessPromise = null;
 let isStopping = false;
 
-function sanitizeTemplateData(templateData) {
+export function sanitizeTemplateData(templateData) {
   if (!templateData || typeof templateData !== 'object' || Array.isArray(templateData)) {
     return {};
   }
   const clean = {};
-  for (const key of ALLOWED_TEMPLATE_DATA_KEYS) {
-    if (templateData[key] !== undefined && templateData[key] !== null) {
-      const val = templateData[key];
-      if (['string', 'number', 'boolean'].includes(typeof val)) {
-        clean[key] = typeof val === 'string' ? val.slice(0, 1000) : val;
+  for (const [key, rule] of Object.entries(TEMPLATE_DATA_RULES)) {
+    const val = templateData[key];
+    if (val === undefined || val === null) continue;
+
+    if (rule.type === 'string') {
+      if (typeof val !== 'string') continue;
+      const sanitizedStr = val.replace(/\0/g, '').trim().slice(0, rule.maxLen);
+      if (sanitizedStr !== '') {
+        clean[key] = sanitizedStr;
       }
+    } else if (rule.type === 'number') {
+      if (typeof val !== 'number' || !Number.isFinite(val) || val < (rule.min ?? 0)) continue;
+      clean[key] = val;
     }
   }
   return clean;
@@ -93,17 +109,12 @@ function buildRenderableEmail(job) {
     return renderPasswordResetEmail(userShape, rawToken);
   }
 
-  const title = job.templateData?.title || job.subject || 'Notification';
-  const message = job.templateData?.message || '';
-  const safeTitle = escapeHtml(title);
-  const safeMessage = escapeHtml(message);
-  const cleanSubject = stripHeaderControlChars(job.subject || `FoodWeb — ${title}`);
-
-  return {
-    subject: cleanSubject,
-    text: message ? `${title}\n\n${message}` : title,
-    html: `<div style="font-family:sans-serif;padding:20px;"><h3 style="color:#F15A24;">${safeTitle}</h3><p>${safeMessage}</p></div>`,
-  };
+  return renderEmailTemplate(job.templateKey, {
+    recipientName: job.recipientName || '',
+    recipientEmail: job.recipientEmail || '',
+    subject: job.subject || '',
+    templateData: sanitizeTemplateData(job.templateData),
+  });
 }
 
 /**

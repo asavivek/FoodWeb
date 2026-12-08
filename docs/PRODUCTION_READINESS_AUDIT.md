@@ -925,3 +925,28 @@
 - **Builds & Syntax Verification:** `node --check` passed on all `server/src/**/*.js` files (backend uses Node ESM with no bundle step); `npm --workspace=client run build` (`vite build`) succeeded cleanly (`✓ built in 9.74s`).
 - **Production Dependency Audits (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
 - **Known Limitations:** Delivery guarantees remain at-least-once across mid-SMTP-commit crashes; Render Free spin-down pauses polling until the next HTTP/health wake-up (queued jobs persist safely in MongoDB Atlas across sleeps); rich Stage 3 templates and additional lifecycle triggers (payment capture/webhooks, restaurant/delivery milestones, refunds, support tickets, security alerts) await Stage 3 approval.
+
+---
+
+### Phase 11 Stage 3A Implementation & Verification Results (2026-12-08)
+
+> **Stage 3A Status:** **COMPLETE (Branded Template System Only — Uncommitted, Pending Review)**  
+> **Scope Boundary:** Implements the shared branded HTML/plain-text email template system for all `11` `EMAIL_TEMPLATE_KEYS` without connecting new controller notification events yet. No new dependencies, no SMTP/encryption secrets configured, and zero real emails sent.
+
+#### Implemented Architecture
+1. **Shared Branded Email Template System ([emailTemplates.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/emailTemplates.js)):**
+   - Implemented `renderBrandedEmailLayout()` using responsive `role="presentation"` tables (`600px` max card width), inline CSS, hidden preheader text, typographic `FoodWeb` header (`#FFF4E8` cream + `#F15A24` primary accent without invented logo URLs), status badges (`#16A34A` success, `#DC2626` danger, `#FFF4E8`/`#D94312` primary), escaped key-value summary tables (omitting undefined/empty fields cleanly), `#F15A24`/`#D94312` CTA buttons with fallback URLs, footer (`FoodWeb Technologies` without invented physical addresses/contacts), and structured plain-text alternatives.
+   - Implemented dedicated renderers for all `11` template keys: `VERIFY_EMAIL`, `PASSWORD_RESET`, `ACCOUNT_SECURITY`, `ORDER_CONFIRMATION`, `RESTAURANT_NEW_ORDER`, `ORDER_STATUS_UPDATE`, `PAYMENT_UPDATE`, `REFUND_UPDATE`, `PARTNER_APPROVAL`, `SUPPORT_UPDATE`, and `GENERIC_NOTIFICATION`.
+   - Enforced `escapeHtml()` on every dynamic HTML field, `stripHeaderControlChars()` on subjects, and `resolveSafeEmailCtaUrl()` + `sanitizeEmailUrl()` on CTA links (blocking unsafe schemes and external/non-origin URLs).
+2. **Existing Service Integration ([emailService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/emailService.js), [emailOutboxService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/emailOutboxService.js)):**
+   - Refactored `renderVerificationEmail()` and `renderPasswordResetEmail()` to delegate to `renderEmailTemplate()` while preserving exported signatures and Stage 1 compatibility.
+   - Expanded `ALLOWED_TEMPLATE_DATA_KEYS` via `TEMPLATE_DATA_RULES` with strict type/range/length validation (`eventType`, `approvalStatus`, `accountStatus`, `ticketStatus`, `ctaPath`, `ctaLabel` alongside existing order/payment/refund/support fields) and updated `buildRenderableEmail()` to dispatch all `11` templates cleanly while keeping Stage 2 AES-256-GCM payload encryption, deduplication, and lease-fenced worker behavior intact.
+
+#### Verification Results (Post-Edit)
+- **Stage 3A Template Test Suite ([emailTemplatesAndCoverage.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/emailTemplatesAndCoverage.test.js)):** `4/4` test groups passed (`11/11` templates rendered & dispatched via mocked SMTP with palette colors, table layout, plain-text fallback, auth renderer parity, sparse field handling, XSS escaping, header injection stripping, allowlist type/length validation, unsafe CTA URL rejection, and clean outbox failure isolation).
+- **Stage 1 & Stage 2 Regression Suites:** [emailSecurity.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/emailSecurity.test.js) (`6/6` passed), [emailOutbox.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/emailOutbox.test.js) (`7/7` passed).
+- **Full Backend Test Suite (`npm --workspace=server run test -- --maxWorkers=2`):** `16/16` files passed, `77/77` tests passed *(mitigating 16-way concurrent `MongoMemoryServer` CPU contention on `tests/customerOrdering.test.js:556`)*.
+- **Full Frontend Test Suite (`npm --workspace=client run test`):** `8/8` files passed, `24/24` tests passed.
+- **Builds & Syntax Verification:** `node --check` passed on all `server/src/**/*.js` files; `npm --workspace=client run build` (`vite build`) succeeded cleanly (`✓ built in 14.28s`).
+- **Production Dependency Audits (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
+- **Next Stage Pending:** Controller/notification event wiring for Stage 3B (`RESTAURANT_NEW_ORDER`, `ORDER_STATUS_UPDATE`, `PAYMENT_UPDATE`, `REFUND_UPDATE`, `PARTNER_APPROVAL`, `SUPPORT_UPDATE`, `ACCOUNT_SECURITY`) awaits Stage 3A approval.

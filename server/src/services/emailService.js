@@ -1,6 +1,7 @@
 import nodemailer from 'nodemailer';
-import { env, getPrimaryClientUrl } from '../config/env.js';
-import { escapeHtml, sanitizeEmailUrl, stripHeaderControlChars } from '../utils/html.js';
+import { env } from '../config/env.js';
+import { stripHeaderControlChars } from '../utils/html.js';
+import { renderEmailTemplate } from './emailTemplates.js';
 
 let transporter = null;
 let cachedTransportKey = '';
@@ -243,28 +244,11 @@ export async function sendEmail({ to, subject, html, text, from }) {
 }
 
 export function renderVerificationEmail(user, rawToken) {
-  const isProduction = env.NODE_ENV === 'production';
-  const clientUrl = getPrimaryClientUrl();
-  const verifyUrl = sanitizeEmailUrl(
-    `${clientUrl}/verify-email?token=${encodeURIComponent(rawToken)}&email=${encodeURIComponent(user.email)}`,
-    { isProduction }
-  );
-  const safeName = escapeHtml(user.name);
-  const safeVerifyUrl = escapeHtml(verifyUrl);
-
-  return {
-    subject: 'Verify your FoodWeb email address',
-    text: `Hi ${user.name || 'there'}, verify your FoodWeb email by visiting: ${verifyUrl}`,
-    html: `
-      <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px;border:1px solid #eee;border-radius:12px;">
-        <h2 style="color:#F15A24;">Welcome to FoodWeb!</h2>
-        <p>Hi ${safeName},</p>
-        <p>Please verify your email address to activate all features on FoodWeb.</p>
-        <a href="${safeVerifyUrl}" style="display:inline-block;padding:12px 24px;background:#C2410C;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">Verify Email</a>
-        <p style="margin-top:16px;color:#666;font-size:13px;">This link expires in 24 hours.</p>
-      </div>
-    `,
-  };
+  return renderEmailTemplate('VERIFY_EMAIL', {
+    recipientName: user?.name || '',
+    recipientEmail: user?.email || '',
+    rawToken,
+  });
 }
 
 export async function sendVerificationEmail(user, rawToken) {
@@ -276,28 +260,11 @@ export async function sendVerificationEmail(user, rawToken) {
 }
 
 export function renderPasswordResetEmail(user, rawToken) {
-  const isProduction = env.NODE_ENV === 'production';
-  const clientUrl = getPrimaryClientUrl();
-  const resetUrl = sanitizeEmailUrl(
-    `${clientUrl}/reset-password?token=${encodeURIComponent(rawToken)}&email=${encodeURIComponent(user.email)}`,
-    { isProduction }
-  );
-  const safeName = escapeHtml(user.name);
-  const safeResetUrl = escapeHtml(resetUrl);
-
-  return {
-    subject: 'Reset your FoodWeb password',
-    text: `Hi ${user.name || 'there'}, reset your FoodWeb password here: ${resetUrl}`,
-    html: `
-      <div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px;border:1px solid #eee;border-radius:12px;">
-        <h2 style="color:#F15A24;">Password Reset Request</h2>
-        <p>Hi ${safeName},</p>
-        <p>We received a request to reset your FoodWeb password. Click below to choose a new password:</p>
-        <a href="${safeResetUrl}" style="display:inline-block;padding:12px 24px;background:#C2410C;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">Reset Password</a>
-        <p style="margin-top:16px;color:#666;font-size:13px;">This link expires in 30 minutes. If you did not request this, you can safely ignore this email.</p>
-      </div>
-    `,
-  };
+  return renderEmailTemplate('PASSWORD_RESET', {
+    recipientName: user?.name || '',
+    recipientEmail: user?.email || '',
+    rawToken,
+  });
 }
 
 export async function sendPasswordResetEmail(user, rawToken) {
