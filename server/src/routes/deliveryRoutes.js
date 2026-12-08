@@ -5,6 +5,9 @@ import {
   getAssignments,
   getDeliveryEarnings,
   getDeliveryHistory,
+  releaseAssignment,
+  reportDeliveryIssue,
+  reportDeliveryIssueSchema,
   toggleAvailability,
   updateAvailabilitySchema,
   updateDeliveryOrderStatus,
@@ -40,10 +43,16 @@ router.patch(
 router.get('/assignments', getAssignments);
 router.post('/assignments/:id/accept', acceptAssignment);
 router.post('/assignments/:id/decline', declineAssignment);
+router.post('/assignments/:id/release', releaseAssignment);
 router.patch(
   '/orders/:id/status',
   validateRequest({ body: updateDeliveryOrderStatusSchema }),
   updateDeliveryOrderStatus
+);
+router.post(
+  '/orders/:id/issue',
+  validateRequest({ body: reportDeliveryIssueSchema }),
+  reportDeliveryIssue
 );
 router.get('/history', getDeliveryHistory);
 router.get('/earnings', getDeliveryEarnings);

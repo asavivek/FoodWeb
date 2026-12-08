@@ -13,20 +13,33 @@ import {
   ORDER_STATUS,
   PAYMENT_METHOD,
   PAYMENT_STATUS,
+  ROLES,
   SOCKET_EVENTS,
 } from '../utils/constants.js';
 import { createNotification } from '../services/notificationService.js';
-import { emitToOrder } from '../sockets/index.js';
+import { emitToOrder, emitToRole } from '../sockets/index.js';
+import { recordActivity } from '../services/activityLogService.js';
 import { runWithOptionalTransaction } from '../config/db.js';
+
+const HTTP_URL_SCHEMA = z
+  .string()
+  .trim()
+  .refine((val) => val === '' || /^https?:\/\/.+/i.test(val), {
+    message: 'Document URL must start with http:// or https://',
+  });
 
 export const updateAvailabilitySchema = z.object({
   isOnline: z.boolean(),
 });
 
-export const updateLocationSchema = z.object({
-  lat: z.number().min(-90).max(90),
-  lng: z.number().min(-180).max(180),
-});
+export const updateLocationSchema = z
+  .object({
+    lat: z.number().finite().min(-90).max(90),
+    lng: z.number().finite().min(-180).max(180),
+  })
+  .refine((val) => !(val.lat === 0 && val.lng === 0), {
+    message: 'Valid non-zero GPS coordinates are required.',
+  });
 
 export const updateDeliveryOrderStatusSchema = z.object({
   status: z.enum([
@@ -36,12 +49,27 @@ export const updateDeliveryOrderStatusSchema = z.object({
   ]),
 });
 
+export const reportDeliveryIssueSchema = z.object({
+  reason: z.string().trim().min(5, 'Issue reason must be at least 5 characters').max(300),
+});
+
 export const updateDeliveryProfileSchema = z.object({
   name: z.string().trim().min(2).max(80).optional(),
   phone: z.string().trim().min(10).max(16).optional(),
   vehicleType: z.enum(['BIKE', 'SCOOTER', 'BICYCLE', 'CAR']).optional(),
-  vehicleNumber: z.string().trim().optional(),
-  licenseNumber: z.string().trim().optional(),
+  vehicleNumber: z.string().trim().max(30).optional(),
+  licenseNumber: z.string().trim().max(40).optional(),
+  aadharOrIdNumber: z.string().trim().max(30).optional(),
+  documents: z
+    .array(
+      z.object({
+        label: z.string().trim().min(1).max(60),
+        url: HTTP_URL_SCHEMA,
+        publicId: z.string().optional().default(''),
+      })
+    )
+    .max(5)
+    .optional(),
 });
 
 function ensureApprovedPartner(user) {
@@ -101,7 +129,7 @@ export const updateLocation = asyncHandler(async (req, res) => {
 export const getAssignments = asyncHandler(async (req, res) => {
   ensureApprovedPartner(req.user);
 
-  const [activeAssignment, openAssignments] = await Promise.all([
+  const [activeAssignment, openAssignmentsRaw] = await Promise.all([
     DeliveryAssignment.findOne({
       deliveryPartnerId: req.user._id,
       assignmentStatus: { $in: ['ACCEPTED', 'PICKED_UP', 'OUT_FOR_DELIVERY'] },
@@ -118,11 +146,25 @@ export const getAssignments = asyncHandler(async (req, res) => {
     })
       .populate({
         path: 'orderId',
-        populate: { path: 'restaurantId', select: 'restaurantName address phone' },
+        select:
+          'orderNumber orderStatus total paymentMethod deliveryAddress.city deliveryAddress.postalCode restaurantId createdAt',
+        populate: { path: 'restaurantId', select: 'restaurantName address.addressLine address.city' },
       })
       .sort({ createdAt: -1 })
       .limit(20),
   ]);
+
+  // Ensure open (unclaimed) assignments never leak customer street address, phone, or recipient name
+  const openAssignments = openAssignmentsRaw.map((doc) => {
+    const obj = doc.toObject();
+    if (obj.orderId?.deliveryAddress) {
+      obj.orderId.deliveryAddress = {
+        city: obj.orderId.deliveryAddress.city,
+        postalCode: obj.orderId.deliveryAddress.postalCode,
+      };
+    }
+    return obj;
+  });
 
   return sendSuccess(res, {
     message: 'Delivery assignments fetched.',
@@ -136,39 +178,67 @@ export const getAssignments = asyncHandler(async (req, res) => {
 export const acceptAssignment = asyncHandler(async (req, res) => {
   ensureApprovedPartner(req.user);
 
-  const existingActive = await DeliveryAssignment.findOne({
-    deliveryPartnerId: req.user._id,
-    assignmentStatus: { $in: ['ACCEPTED', 'PICKED_UP', 'OUT_FOR_DELIVERY'] },
-  });
+  const { assignment, order } = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
 
-  if (existingActive) {
-    throw new ApiError(
-      409,
-      'You already have an active delivery assignment. Complete it before accepting another.'
-    );
-  }
-
-  const assignment = await DeliveryAssignment.findOneAndUpdate(
-    { _id: req.params.id, assignmentStatus: 'OPEN' },
-    {
-      $set: {
+    const existingActive = await DeliveryAssignment.findOne(
+      {
         deliveryPartnerId: req.user._id,
-        assignmentStatus: 'ACCEPTED',
-        acceptedAt: new Date(),
+        assignmentStatus: { $in: ['ACCEPTED', 'PICKED_UP', 'OUT_FOR_DELIVERY'] },
       },
-    },
-    { new: true }
-  );
+      null,
+      sessionOpts
+    );
 
-  if (!assignment) {
-    throw new ApiError(409, 'This assignment is no longer available.');
-  }
+    if (existingActive) {
+      throw new ApiError(
+        409,
+        'You already have an active delivery assignment. Complete it before accepting another.'
+      );
+    }
 
-  const order = await Order.findByIdAndUpdate(
-    assignment.orderId,
-    { $set: { deliveryPartnerId: req.user._id } },
-    { new: true }
-  );
+    const claimed = await DeliveryAssignment.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        assignmentStatus: 'OPEN',
+        declinedBy: { $ne: req.user._id },
+      },
+      {
+        $set: {
+          deliveryPartnerId: req.user._id,
+          assignmentStatus: 'ACCEPTED',
+          acceptedAt: new Date(),
+        },
+      },
+      { new: true, ...sessionOpts }
+    );
+
+    if (!claimed) {
+      throw new ApiError(409, 'This assignment is no longer available.');
+    }
+
+    const linkedOrder = await Order.findOneAndUpdate(
+      {
+        _id: claimed.orderId,
+        orderStatus: ORDER_STATUS.READY_FOR_PICKUP,
+        deliveryPartnerId: null,
+      },
+      { $set: { deliveryPartnerId: req.user._id } },
+      { new: true, ...sessionOpts }
+    );
+
+    if (!linkedOrder) {
+      if (!session) {
+        await DeliveryAssignment.updateOne(
+          { _id: claimed._id },
+          { $set: { deliveryPartnerId: null, assignmentStatus: 'OPEN', acceptedAt: null } }
+        ).catch(() => {});
+      }
+      throw new ApiError(409, 'Order is no longer ready for pickup or has been assigned.');
+    }
+
+    return { assignment: claimed, order: linkedOrder };
+  });
 
   if (order) {
     await createNotification({
@@ -208,6 +278,150 @@ export const declineAssignment = asyncHandler(async (req, res) => {
     throw new ApiError(404, 'Open delivery assignment not found.');
   }
   return sendSuccess(res, { message: 'Assignment declined.' });
+});
+
+export const releaseAssignment = asyncHandler(async (req, res) => {
+  ensureApprovedPartner(req.user);
+
+  const { assignment, order } = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const claimed = await DeliveryAssignment.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        deliveryPartnerId: req.user._id,
+        assignmentStatus: 'ACCEPTED',
+      },
+      {
+        $set: {
+          deliveryPartnerId: null,
+          assignmentStatus: 'OPEN',
+          acceptedAt: null,
+        },
+        $addToSet: { declinedBy: req.user._id },
+      },
+      { new: true, ...sessionOpts }
+    );
+
+    if (!claimed) {
+      throw new ApiError(
+        400,
+        'Only accepted assignments that have not been picked up can be released.'
+      );
+    }
+
+    const releasedOrder = await Order.findOneAndUpdate(
+      {
+        _id: claimed.orderId,
+        deliveryPartnerId: req.user._id,
+        orderStatus: ORDER_STATUS.READY_FOR_PICKUP,
+      },
+      {
+        $set: { deliveryPartnerId: null },
+        $push: {
+          statusHistory: {
+            status: ORDER_STATUS.READY_FOR_PICKUP,
+            updatedBy: req.user._id,
+            note: 'Released by delivery partner for reassignment',
+          },
+        },
+      },
+      { new: true, ...sessionOpts }
+    );
+
+    if (!releasedOrder) {
+      if (!session) {
+        await DeliveryAssignment.updateOne(
+          { _id: claimed._id },
+          {
+            $set: { deliveryPartnerId: req.user._id, assignmentStatus: 'ACCEPTED' },
+            $pull: { declinedBy: req.user._id },
+          }
+        ).catch(() => {});
+      }
+      throw new ApiError(409, 'Order status changed; cannot release assignment.');
+    }
+
+    return { assignment: claimed, order: releasedOrder };
+  });
+
+  const restaurant = await Restaurant.findById(order.restaurantId).select(
+    'restaurantName address.city'
+  );
+  emitToRole(ROLES.DELIVERY, SOCKET_EVENTS.DELIVERY_ASSIGNED, {
+    assignmentId: assignment._id,
+    orderId: order._id,
+    orderNumber: order.orderNumber,
+    restaurantName: restaurant?.restaurantName || 'Restaurant',
+    city: restaurant?.address?.city || '',
+    deliveryEarning: assignment.deliveryEarning,
+  });
+
+  return sendSuccess(res, {
+    message: 'Assignment released back to available delivery queue.',
+    data: { assignment },
+  });
+});
+
+export const reportDeliveryIssue = asyncHandler(async (req, res) => {
+  ensureApprovedPartner(req.user);
+  const { reason } = req.body;
+
+  const existing = await Order.findOne({
+    _id: req.params.id,
+    deliveryPartnerId: req.user._id,
+    orderStatus: { $in: [ORDER_STATUS.PICKED_UP, ORDER_STATUS.OUT_FOR_DELIVERY] },
+  });
+  if (!existing) {
+    throw new ApiError(
+      404,
+      'Active assigned order in pickup or out-for-delivery stage not found.'
+    );
+  }
+
+  const order = await Order.findOneAndUpdate(
+    {
+      _id: existing._id,
+      deliveryPartnerId: req.user._id,
+      orderStatus: existing.orderStatus,
+    },
+    {
+      $push: {
+        statusHistory: {
+          status: existing.orderStatus,
+          updatedBy: req.user._id,
+          note: `Delivery issue reported: ${reason}`,
+        },
+      },
+    },
+    { new: true }
+  );
+
+  const restaurant = await Restaurant.findById(order.restaurantId).select('ownerId restaurantName');
+  if (restaurant?.ownerId) {
+    await createNotification({
+      userId: restaurant.ownerId,
+      title: 'Delivery Issue Reported',
+      message: `Rider reported an issue on order ${order.orderNumber}: ${reason}`,
+      category: 'SYSTEM',
+      relatedOrderId: order._id,
+      relatedUrl: `/restaurant/orders/${order._id}`,
+    });
+  }
+
+  await recordActivity({
+    actorId: req.user._id,
+    actorRole: ROLES.DELIVERY,
+    action: 'DELIVERY_ISSUE_REPORTED',
+    targetType: 'Order',
+    targetId: order._id,
+    metadata: { reason, orderNumber: order.orderNumber },
+    req,
+  });
+
+  return sendSuccess(res, {
+    message: 'Delivery issue recorded and restaurant notified.',
+    data: { order },
+  });
 });
 
 export const updateDeliveryOrderStatus = asyncHandler(async (req, res) => {
@@ -419,8 +633,8 @@ export const getDeliveryHistory = asyncHandler(async (req, res) => {
   })
     .populate({
       path: 'orderId',
-      select: 'orderNumber total deliveryAddress createdAt',
-      populate: { path: 'restaurantId', select: 'restaurantName address' },
+      select: 'orderNumber total deliveryAddress.city deliveryAddress.postalCode createdAt',
+      populate: { path: 'restaurantId', select: 'restaurantName address.city' },
     })
     .sort({ deliveredAt: -1 })
     .limit(50);
@@ -497,6 +711,16 @@ export const getDeliveryEarnings = asyncHandler(async (req, res) => {
 
 export const updateDeliveryProfile = asyncHandler(async (req, res) => {
   const user = await User.findById(req.user._id);
+  if (
+    [APPROVAL_STATUS.SUSPENDED, APPROVAL_STATUS.REJECTED].includes(
+      user.deliveryProfile?.approvalStatus
+    )
+  ) {
+    throw new ApiError(
+      403,
+      `Delivery profile status is ${user.deliveryProfile.approvalStatus}. Profile edits are disabled.`
+    );
+  }
   if (req.body.name) user.name = req.body.name;
   if (req.body.phone) user.phone = req.body.phone;
   if (req.body.vehicleType) user.deliveryProfile.vehicleType = req.body.vehicleType;
@@ -505,6 +729,12 @@ export const updateDeliveryProfile = asyncHandler(async (req, res) => {
   }
   if (req.body.licenseNumber !== undefined) {
     user.deliveryProfile.licenseNumber = req.body.licenseNumber;
+  }
+  if (req.body.aadharOrIdNumber !== undefined) {
+    user.deliveryProfile.aadharOrIdNumber = req.body.aadharOrIdNumber;
+  }
+  if (req.body.documents !== undefined) {
+    user.deliveryProfile.documents = req.body.documents;
   }
   await user.save();
 

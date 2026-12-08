@@ -396,6 +396,54 @@
 - **Frontend Production Build (`npm --workspace=client run build`):** Passed cleanly (`dist/assets/index-BAYnht6y.js` built).
 - **Dependency Audit (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
 
+### Remaining Risks
+- **Cloudinary Live Uploads Unverified:** Real Cloudinary upload/destroy calls cannot execute without credentials; external HTTPS image URLs remain supported.
+
+### Phase 6 Production Deployment & Live Verification (2026-12-08)
+- **GitHub Commit Pushed:** `889c8d2` (`main` on `https://github.com/asavivek/FoodWeb`)
+- **Vercel Deployment:** `dpl_5mnnDG1NL6FfaLemC1YajdHVntT5` (`https://foodweb-jfgw2xukh-asavivek.vercel.app` → `https://foodweb-eight-chi.vercel.app`, status `READY`)
+- **Render Deployment:** `https://foodweb-api-xf1o.onrender.com` (deployed commit `889c8d2` from `main`)
+- **Live Verification Results (Zero Production Orders Created, Zero Store Data Mutated):**
+  - `GET https://foodweb-eight-chi.vercel.app/`, `/restaurants`, `/restaurant/dashboard`, `/restaurant/menu` → `200 OK`
+  - `GET https://foodweb-api-xf1o.onrender.com/api/v1/health` → `200 OK`, `data.status: "OK"`, `data.database: "CONNECTED"`
+  - `GET /api/v1/restaurants` → `200 OK` (`3` approved restaurants)
+  - Unauthenticated `/restaurants/me/analytics` & `/uploads/status` → `401`; Customer cross-role `/restaurants/me/analytics`, `/restaurant/orders`, `POST /menu` → `403`
+  - Restaurant Partner (`spicegarden@foodweb.app`): `/restaurants/me/profile` (`200`, `APPROVED`), `/restaurants/me/analytics` (`200`, `netEarnings` metric confirmed live), `/menu/categories` (`200`, `2`), `/menu/my-items` (`200`, `4`), `/restaurant/orders` (`200`, pagination `meta` confirmed), `/uploads/status` (`200`, `cloudinaryConfigured: false`)
+  - Validation & Isolation Guards: `POST /menu` (`price: -5`) → `400`, `PATCH /restaurants/:id` (`openTime: "25:99"` & `javascript:alert(1)`) → `400`, cross-role `/payments/verify` → `403`, `/delivery/assignments` → `403`.
+
+---
+
+## Phase 7 – Delivery Management Audit & Hardening (2026-12-08)
+
+### Audit Findings
+1. **Customer Address & Contact PII Leak on Open Assignments ([deliveryController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/deliveryController.js)):** `GET /api/v1/delivery/assignments` populated full `Order` documents inside `openAssignments`, exposing customer street address, recipient name, phone number, items, and coordinates to all riders before anyone claimed the assignment. `getDeliveryHistory()` also leaked full `deliveryAddress` details on completed deliveries.
+2. **Non-Atomic Assignment Accept Without Cancelled-Order Guard:** `acceptAssignment()` updated `DeliveryAssignment` and `Order` in separate un-transacted steps and did not verify `Order.orderStatus === 'READY_FOR_PICKUP' && deliveryPartnerId === null`, risking inconsistent assignment state if cancelled concurrently.
+3. **No Reassignment or Failed-Delivery Handling:** Once a rider claimed an assignment (`ACCEPTED`), there was no endpoint or UI to release an unpicked task back to the queue (`OPEN`) for another rider, nor to report delivery issues during transit.
+4. **Incomplete Document & KYC Management:** `User.deliveryProfile` included `aadharOrIdNumber` and `documents`, but neither `updateDeliveryProfileSchema` nor `DeliveryProfilePage` exposed them cleanly; suspended delivery profiles were also not blocked from profile edits.
+5. **GPS Coordinate Edge Cases:** `updateLocationSchema` allowed `(0, 0)` Null-Island coordinates and non-finite inputs without explicit `.finite()` / zero-pair rejection.
+6. **Frontend Missing States & Mobile Wrapping ([DeliveryPages.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/delivery/DeliveryPages.jsx)):** Delivery pages queried `/delivery/assignments` even when unapproved/suspended (`403`), lacked `isError` retry banners, lacked `order:cancelled` socket refresh on the active delivery page, lacked distinct `SUSPENDED`/`REJECTED` vs `PENDING_APPROVAL` banners, and needed responsive mobile stacking on assignment/history cards.
+
+### Improvements Implemented & Files Modified
+- **Backend:**
+  - [deliveryController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/deliveryController.js):
+    - Masked `openAssignments` `deliveryAddress` (`city` and `postalCode` only) and `getDeliveryHistory` (`city`/`postalCode`, no customer street/phone) until/unless actively assigned.
+    - Wrapped `acceptAssignment()` inside `runWithOptionalTransaction()` with atomic active-assignment guard, `declinedBy` filter, and `Order` `{ orderStatus: READY_FOR_PICKUP, deliveryPartnerId: null }` check + rollback.
+    - Added `releaseAssignment()` (`POST /api/v1/delivery/assignments/:id/release`) allowing pre-pickup (`ACCEPTED` + `READY_FOR_PICKUP`) reassignment back to `OPEN` with `declinedBy` exclusion and `DELIVERY_ASSIGNED` socket broadcast.
+    - Added `reportDeliveryIssue()` (`POST /api/v1/delivery/orders/:id/issue`) logging `statusHistory` issue notes, notifying restaurant owners (`category: 'SYSTEM'`), and recording `DELIVERY_ISSUE_REPORTED` audit entries without altering pricing or payment status.
+    - Hardened `updateLocationSchema` (`.finite()` + non-`(0,0)` refinement) and expanded `updateDeliveryProfileSchema` (`aadharOrIdNumber`, HTTP(S)-validated `documents`, and `SUSPENDED`/`REJECTED` edit lock).
+  - [deliveryRoutes.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/routes/deliveryRoutes.js): Registered `/assignments/:id/release` and `/orders/:id/issue` with Zod validation.
+- **Frontend:**
+  - [DeliveryPages.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/delivery/DeliveryPages.jsx): Added `ApprovalRestrictionNotice` (`SUSPENDED`/`REJECTED` vs `PENDING_APPROVAL`), gated assignment fetches on `APPROVED`, added offline reminder + Go Online button, displayed masked `Dropoff Area` on open assignments, added `Release Task` button + `Report Issue` modal + `order:cancelled` socket listener on `DeliveryActiveOrderPage`, added `Government ID / Aadhar` & `ImageUploader` KYC document CRUD on `DeliveryProfilePage`, and added `isError` retry controls and mobile-responsive layouts across all 5 views.
+- **Tests:**
+  - [deliveryManagement.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/deliveryManagement.test.js) and [deliveryManagement.test.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/test/deliveryManagement.test.jsx).
+
+### Verification & Test Results (Post-Final Edit)
+- **Backend Suite (`npm --workspace=server run test`):** `10/10` files passed, `47/47` tests passed (`deliveryManagement.test.js` `3/3`).
+- **Frontend Suite (`npm --workspace=client run test`):** `5/5` files passed, `17/17` tests passed (`deliveryManagement.test.jsx` `3/3`).
+- **Frontend Production Build (`npm --workspace=client run build`):** Passed cleanly (`dist/assets/index-7KeIwnPT.js` built in `9.23s`).
+- **Dependency Audit (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
+
 ### Remaining Risks & Deployment Requirements
-- **Cloudinary Live Uploads Unverified:** Real Cloudinary upload/destroy calls cannot execute without credentials; external HTTPS image URLs work reliably in the meantime.
-- **Deployment Required:** Both **Render** (backend) and **Vercel** (frontend) require commit, push to `main`, and deployment to activate Phase 6 updates. No code pushed yet (awaiting user approval).
+- **Google Maps Interactive Map Fallback:** `VITE_GOOGLE_MAPS_API_KEY` is unconfigured in Vercel; [DeliveryTrackingMap.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/components/common/DeliveryTrackingMap.jsx) displays live GPS coordinates and pickup/dropoff checkpoints cleanly without interactive map tiles until a Google Maps key is supplied.
+- **Socket Role Broadcast & Offline Filter:** `emitToRole(ROLES.DELIVERY, 'delivery:assigned', ...)` broadcasts to all connected delivery partners; partners only act on open tasks after approval, and declined tasks are excluded per `declinedBy`.
+- **Deployment Required:** Both **Render** (backend) and **Vercel** (frontend) require commit, push to `main`, and deployment to activate Phase 7 updates. No code committed or pushed yet (awaiting user approval).
