@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
 import { Plus, Trash2, Edit3 } from 'lucide-react';
@@ -8,25 +9,30 @@ export function RestaurantCategoriesPage() {
   const queryClient = useQueryClient();
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [displayOrder, setDisplayOrder] = useState(0);
   const [editingId, setEditingId] = useState(null);
 
-  const { data: categories = [], isLoading } = useQuery({
+  const { data: categories = [], isLoading, isError, error, refetch } = useQuery({
     queryKey: ['restaurant-categories'],
     queryFn: async () => {
       const res = await api.get('/menu/categories');
       return res.data.data.categories;
     },
+    retry: false,
   });
 
   const saveMutation = useMutation({
-    mutationFn: () =>
-      editingId
-        ? api.patch(`/menu/categories/${editingId}`, { name, description })
-        : api.post('/menu/categories', { name, description }),
+    mutationFn: () => {
+      const payload = { name, description, displayOrder: Number(displayOrder) || 0 };
+      return editingId
+        ? api.patch(`/menu/categories/${editingId}`, payload)
+        : api.post('/menu/categories', payload);
+    },
     onSuccess: () => {
       toast.success(editingId ? 'Category updated' : 'Category created');
       setName('');
       setDescription('');
+      setDisplayOrder(0);
       setEditingId(null);
       queryClient.invalidateQueries({ queryKey: ['restaurant-categories'] });
     },
@@ -42,6 +48,20 @@ export function RestaurantCategoriesPage() {
     onError: (err) => toast.error(getApiErrorMessage(err)),
   });
 
+  if (isError && error?.response?.status === 404) {
+    return (
+      <div className="card-surface p-8 text-center">
+        <p className="font-semibold text-charcoal">Register your restaurant profile first</p>
+        <p className="mt-1 text-sm text-stone-500">
+          Set up your kitchen profile before creating menu categories.
+        </p>
+        <Link to="/restaurant/profile" className="btn-primary mt-4 inline-flex">
+          Set Up Restaurant Profile
+        </Link>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       <div className="card-surface max-w-xl p-6">
@@ -55,13 +75,24 @@ export function RestaurantCategoriesPage() {
           }}
           className="mt-4 space-y-3"
         >
-          <input
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Category Name (e.g. Signature Biryanis)"
-            className="input-field"
-            required
-          />
+          <div className="grid gap-3 sm:grid-cols-3">
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Category Name (e.g. Signature Biryanis)"
+              className="input-field sm:col-span-2"
+              required
+            />
+            <input
+              type="number"
+              min="0"
+              value={displayOrder}
+              onChange={(e) => setDisplayOrder(e.target.value)}
+              placeholder="Order"
+              title="Display order"
+              className="input-field"
+            />
+          </div>
           <input
             value={description}
             onChange={(e) => setDescription(e.target.value)}
@@ -80,6 +111,7 @@ export function RestaurantCategoriesPage() {
                   setEditingId(null);
                   setName('');
                   setDescription('');
+                  setDisplayOrder(0);
                 }}
                 className="btn-secondary"
               >
@@ -96,6 +128,13 @@ export function RestaurantCategoriesPage() {
         </div>
         {isLoading ? (
           <div className="p-6 text-sm text-stone-500">Loading categories...</div>
+        ) : isError ? (
+          <div className="p-6 text-sm text-danger">
+            Unable to load categories.{' '}
+            <button type="button" onClick={() => refetch()} className="font-bold underline">
+              Retry
+            </button>
+          </div>
         ) : categories.length === 0 ? (
           <div className="p-6 text-sm text-stone-500">No categories created yet.</div>
         ) : (
@@ -109,10 +148,12 @@ export function RestaurantCategoriesPage() {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    aria-label={`Edit ${cat.name}`}
                     onClick={() => {
                       setEditingId(cat._id);
                       setName(cat.name);
                       setDescription(cat.description || '');
+                      setDisplayOrder(cat.displayOrder || 0);
                     }}
                     className="rounded-lg p-2 text-stone-500 hover:bg-cream hover:text-primary"
                   >
@@ -120,8 +161,10 @@ export function RestaurantCategoriesPage() {
                   </button>
                   <button
                     type="button"
+                    aria-label={`Delete ${cat.name}`}
+                    disabled={deleteMutation.isPending}
                     onClick={() => deleteMutation.mutate(cat._id)}
-                    className="rounded-lg p-2 text-stone-500 hover:bg-red-50 hover:text-danger"
+                    className="rounded-lg p-2 text-stone-500 hover:bg-red-50 hover:text-danger disabled:opacity-40"
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>

@@ -10,7 +10,7 @@ export function RestaurantProfilePage() {
   const queryClient = useQueryClient();
   const refreshMe = useAuthStore((s) => s.refreshMe);
 
-  const { data: restaurant, isLoading } = useQuery({
+  const { data: restaurant, isLoading, isError, refetch } = useQuery({
     queryKey: ['my-restaurant'],
     queryFn: async () => {
       const res = await api.get('/restaurants/me/profile');
@@ -23,6 +23,7 @@ export function RestaurantProfilePage() {
     description: '',
     phone: '',
     cuisineTypes: '',
+    promoTag: '',
     addressLine: '',
     city: '',
     state: '',
@@ -33,7 +34,7 @@ export function RestaurantProfilePage() {
     estimatedDeliveryTime: 30,
     priceForTwo: 400,
     isPureVeg: false,
-    isOpen: true,
+    isOpen: false,
     isDeliveryAvailable: true,
     baseFee: 30,
     freeDeliveryAbove: 499,
@@ -48,6 +49,7 @@ export function RestaurantProfilePage() {
         description: restaurant.description || '',
         phone: restaurant.phone || '',
         cuisineTypes: (restaurant.cuisineTypes || []).join(', '),
+        promoTag: restaurant.promoTag || '',
         addressLine: restaurant.address?.addressLine || '',
         city: restaurant.address?.city || '',
         state: restaurant.address?.state || '',
@@ -58,7 +60,7 @@ export function RestaurantProfilePage() {
         estimatedDeliveryTime: restaurant.estimatedDeliveryTime ?? 30,
         priceForTwo: restaurant.priceForTwo ?? 400,
         isPureVeg: Boolean(restaurant.isPureVeg),
-        isOpen: restaurant.isOpen ?? true,
+        isOpen: restaurant.approvalStatus === 'APPROVED' ? Boolean(restaurant.isOpen) : false,
         isDeliveryAvailable: restaurant.isDeliveryAvailable ?? true,
         baseFee: restaurant.deliverySettings?.baseFee ?? 30,
         freeDeliveryAbove: restaurant.deliverySettings?.freeDeliveryAbove ?? 499,
@@ -75,6 +77,7 @@ export function RestaurantProfilePage() {
         description: form.description,
         phone: form.phone,
         cuisineTypes: form.cuisineTypes.split(',').map((s) => s.trim()).filter(Boolean),
+        promoTag: form.promoTag,
         address: {
           addressLine: form.addressLine,
           city: form.city,
@@ -86,8 +89,9 @@ export function RestaurantProfilePage() {
         estimatedDeliveryTime: Number(form.estimatedDeliveryTime),
         priceForTwo: Number(form.priceForTwo),
         isPureVeg: form.isPureVeg,
-        isOpen: form.isOpen,
-        isDeliveryAvailable: form.isDeliveryAvailable,
+        ...(restaurant?.approvalStatus === 'APPROVED'
+          ? { isOpen: form.isOpen, isDeliveryAvailable: form.isDeliveryAvailable }
+          : {}),
         deliverySettings: {
           baseFee: Number(form.baseFee),
           freeDeliveryAbove: Number(form.freeDeliveryAbove),
@@ -109,6 +113,19 @@ export function RestaurantProfilePage() {
   });
 
   if (isLoading) return <div className="h-64 animate-pulse rounded-2xl bg-stone-200" />;
+  if (isError) {
+    return (
+      <div className="card-surface p-8 text-center">
+        <p className="font-semibold text-charcoal">Could not load your restaurant profile.</p>
+        <button type="button" onClick={() => refetch()} className="btn-primary mt-4">
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  const isApproved = restaurant?.approvalStatus === 'APPROVED';
+  const isBlockedStatus = ['SUSPENDED', 'REJECTED'].includes(restaurant?.approvalStatus);
 
   return (
     <div className="card-surface max-w-4xl p-6">
@@ -167,6 +184,32 @@ export function RestaurantProfilePage() {
           </div>
         </div>
 
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs font-semibold uppercase text-stone-600">
+              Kitchen Phone
+            </label>
+            <input
+              value={form.phone}
+              onChange={(e) => setForm({ ...form, phone: e.target.value })}
+              placeholder="+91 9876543210"
+              className="input-field"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-semibold uppercase text-stone-600">
+              Promo Tag (Optional)
+            </label>
+            <input
+              value={form.promoTag}
+              onChange={(e) => setForm({ ...form, promoTag: e.target.value })}
+              placeholder="e.g. 20% OFF, Woodfired"
+              className="input-field"
+              maxLength={60}
+            />
+          </div>
+        </div>
+
         <div>
           <label className="mb-1 block text-xs font-semibold uppercase text-stone-600">
             Description
@@ -179,23 +222,30 @@ export function RestaurantProfilePage() {
           />
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-4">
+        <div className="grid gap-4 sm:grid-cols-5">
           <input
-            placeholder="Address Line"
+            placeholder="Address Line *"
             value={form.addressLine}
             onChange={(e) => setForm({ ...form, addressLine: e.target.value })}
             className="input-field sm:col-span-2"
             required
           />
           <input
-            placeholder="City"
+            placeholder="City *"
             value={form.city}
             onChange={(e) => setForm({ ...form, city: e.target.value })}
             className="input-field"
             required
           />
           <input
-            placeholder="Postal Code"
+            placeholder="State *"
+            value={form.state}
+            onChange={(e) => setForm({ ...form, state: e.target.value })}
+            className="input-field"
+            required
+          />
+          <input
+            placeholder="Postal Code *"
             value={form.postalCode}
             onChange={(e) => setForm({ ...form, postalCode: e.target.value })}
             className="input-field"
@@ -203,7 +253,7 @@ export function RestaurantProfilePage() {
           />
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-4">
+        <div className="grid gap-4 sm:grid-cols-3 lg:grid-cols-6">
           <div>
             <label className="mb-1 block text-xs font-semibold uppercase text-stone-600">Opens</label>
             <input
@@ -226,6 +276,7 @@ export function RestaurantProfilePage() {
             <label className="mb-1 block text-xs font-semibold uppercase text-stone-600">Min Order (₹)</label>
             <input
               type="number"
+              min="0"
               value={form.minimumOrder}
               onChange={(e) => setForm({ ...form, minimumOrder: e.target.value })}
               className="input-field"
@@ -235,42 +286,81 @@ export function RestaurantProfilePage() {
             <label className="mb-1 block text-xs font-semibold uppercase text-stone-600">ETA (mins)</label>
             <input
               type="number"
+              min="5"
+              max="180"
               value={form.estimatedDeliveryTime}
               onChange={(e) => setForm({ ...form, estimatedDeliveryTime: e.target.value })}
               className="input-field"
             />
           </div>
+          <div>
+            <label className="mb-1 block text-xs font-semibold uppercase text-stone-600">Delivery Fee (₹)</label>
+            <input
+              type="number"
+              min="0"
+              value={form.baseFee}
+              onChange={(e) => setForm({ ...form, baseFee: e.target.value })}
+              className="input-field"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-semibold uppercase text-stone-600">Free Above (₹)</label>
+            <input
+              type="number"
+              min="0"
+              value={form.freeDeliveryAbove}
+              onChange={(e) => setForm({ ...form, freeDeliveryAbove: e.target.value })}
+              className="input-field"
+            />
+          </div>
         </div>
 
-        <div className="flex flex-wrap gap-6 rounded-xl bg-canvas p-4 text-sm font-medium">
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={form.isOpen}
-              onChange={(e) => setForm({ ...form, isOpen: e.target.checked })}
-            />
-            Accepting Orders (Open)
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={form.isDeliveryAvailable}
-              onChange={(e) => setForm({ ...form, isDeliveryAvailable: e.target.checked })}
-            />
-            Delivery Available
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={form.isPureVeg}
-              onChange={(e) => setForm({ ...form, isPureVeg: e.target.checked })}
-            />
-            Pure Vegetarian Kitchen
-          </label>
+        <div className="space-y-2 rounded-xl bg-canvas p-4 text-sm font-medium">
+          <div className="flex flex-wrap gap-6">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={form.isOpen}
+                disabled={!isApproved}
+                onChange={(e) => setForm({ ...form, isOpen: e.target.checked })}
+              />
+              Accepting Orders (Open)
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={form.isDeliveryAvailable}
+                disabled={!isApproved}
+                onChange={(e) => setForm({ ...form, isDeliveryAvailable: e.target.checked })}
+              />
+              Delivery Available
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={form.isPureVeg}
+                onChange={(e) => setForm({ ...form, isPureVeg: e.target.checked })}
+              />
+              Pure Vegetarian Kitchen
+            </label>
+          </div>
+          {!isApproved && (
+            <p className="text-xs text-amber-700">
+              Live Open &amp; Delivery toggles unlock after an administrator approves your restaurant.
+            </p>
+          )}
         </div>
 
-        <button type="submit" disabled={saveMutation.isPending} className="btn-primary">
-          {saveMutation.isPending ? 'Saving...' : 'Save Restaurant Profile'}
+        <button
+          type="submit"
+          disabled={saveMutation.isPending || isBlockedStatus}
+          className="btn-primary disabled:cursor-not-allowed disabled:opacity-55"
+        >
+          {saveMutation.isPending
+            ? 'Saving...'
+            : isBlockedStatus
+              ? `Account ${restaurant?.approvalStatus}`
+              : 'Save Restaurant Profile'}
         </button>
       </form>
     </div>

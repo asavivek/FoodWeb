@@ -346,5 +346,56 @@
 - **Frontend Production Build (`npm --workspace=client run build`):** Succeeded (`dist/assets/index-C8RcuvRl.js` built).
 - **Dependency Audit (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
 
-### Deployment Status
-- **Deployment Required:** Both backend (Render) and frontend (Vercel) require commit & deployment to activate Phase 5 customer ordering hardening in production. No changes pushed yet (awaiting approval).
+### Phase 5 Production Deployment & Live Verification (2026-12-08)
+- **GitHub Commit Pushed:** `fd46c68` (`main` on `https://github.com/asavivek/FoodWeb`)
+- **Vercel Deployment:** `dpl_F7wj1RZk3PmWCyCXz9jjuqD2khUn` (`https://foodweb-gvk9nrvq2-asavivek.vercel.app` → `https://foodweb-eight-chi.vercel.app`, status `READY`)
+- **Render Deployment:** `https://foodweb-api-xf1o.onrender.com` (deployed commit `fd46c68` from `main`)
+- **Live Verification Results (Executed Post-Deploy, Zero Production Orders Created):**
+  - `GET https://foodweb-eight-chi.vercel.app/`, `/restaurants`, `/cart` → `200 OK`
+  - `GET https://foodweb-api-xf1o.onrender.com/api/v1/health` → `200 OK`, `data.status: "OK"`, `data.database: "CONNECTED"`
+  - `GET /api/v1/restaurants` → `200 OK` (`3` restaurants); `GET /api/v1/restaurants?q=C%2B%2B` → `200 OK` (regex-safe search)
+  - `GET /api/v1/restaurants/:slug` & `GET /api/v1/restaurants/:id/menu` → `200 OK` (`2` menu items)
+  - `GET /api/v1/payments/config-status` → `200 OK`, `razorpayConfigured: false`
+  - Authenticated Cart Operations (`POST /cart/items` → `200`, `PATCH /cart/items/:id` → `200`, restored clean via `DELETE /cart/items/:id` & `/auth/logout`)
+  - Safe Checkout Guards: `POST /orders` with `RAZORPAY` (`503` unconfigured guard) & invalid `addressId` (`404`); Atlas `orders` total count verified at `0`
+  - **Live Atlas Index Confirmed Post-Deploy:** `orders.customerId_1_idempotencyKey_1` (`unique: true`, `partialFilterExpression: { idempotencyKey: { $type: "string" } }`) active.
+
+---
+
+## Phase 6 – Restaurant Management Audit & Hardening (2026-12-08)
+
+### Audit Findings
+1. **Incomplete `RestaurantProfilePage.jsx` Form Fields:** `state`, `phone`, `promoTag`, and `deliverySettings` (`baseFee`, `freeDeliveryAbove`) were initialized in React state and sent in API payloads, but missing from the form UI — breaking new restaurant onboarding (`address.state` required by backend Zod) and preventing partners from editing delivery fees.
+2. **Unrestricted Pending / Suspended Store Mutations:** Pending restaurants initialized `isOpen: false` only at seed time (`POST /restaurants` allowed `isOpen: true` on update while pending), and `SUSPENDED` / `REJECTED` restaurants were not blocked from modifying store profiles, creating/editing menus, or fetching live orders.
+3. **Weak Menu Customization & URL Validation:** `menuItemSchema` allowed `maxSelections > options.length`, empty options on required customization groups, duplicate group/option/add-on names, and non-HTTP image URLs (`javascript:` / `ftp:`).
+4. **Menu UI Missing Removal & State Safety Controls:** [RestaurantMenuPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/restaurant/RestaurantMenuPage.jsx) mutated nested customization arrays directly and lacked buttons to remove customization groups, remove options, toggle `required`, or delete add-ons, plus lacked `onError` handlers and menu search/category filtering.
+5. **Upload Endpoint Security Vulnerability (`uploadController.js`):** `POST /api/v1/uploads/image` accepted an arbitrary unverified `replacePublicId` from any authenticated user and passed it to `deleteImage()`, creating an IDOR asset-deletion risk if Cloudinary was enabled, and allowed arbitrary folder strings without a whitelist.
+6. **Missing Error / Onboarding States:** Dashboard, Profile, Categories, Menu, and Orders partner pages lacked `404` onboarding CTAs, `403` suspension/approval restriction alerts, and transient fetch retry controls.
+
+### Improvements Implemented & Files Modified
+- **Backend:**
+  - [restaurantController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/restaurantController.js): Validated `HH:MM` operating hours, `daysOpen` enum, HTTP(S) logo/banner URLs, and bounded numeric settings; forced `isOpen: false` at onboarding creation; blocked `SUSPENDED`/`REJECTED` store edits (`403`) and blocked opening live (`isOpen: true`) while `PENDING_APPROVAL` (`403`); stripped `slug`, `averageRating`, and `totalReviews` on updates; enriched `getRestaurantAnalytics()` with `netEarnings` (after `commissionRate`) and `averageOrderValue`.
+  - [menuController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/menuController.js): Added `assertMenuWritable()` blocking `SUSPENDED`/`REJECTED` stores (`403`); enforced unique customization group/option/add-on names, `options.min(1)`, `maxSelections <= options.length`, and HTTP(S) image URL validation.
+  - [restaurantOrderController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/restaurantOrderController.js): Blocked `SUSPENDED`/`REJECTED` access in `listRestaurantOrders()` (`403`), validated status query filters, and added pagination `meta`.
+  - [uploadController.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/controllers/uploadController.js) & [uploadRoutes.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/routes/uploadRoutes.js): Added `GET /api/v1/uploads/status`, restricted folder names to an explicit `foodweb/*` allowlist, and removed unverified `replacePublicId` deletion.
+- **Frontend:**
+  - [ImageUploader.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/components/common/ImageUploader.jsx): Checks `/uploads/status`, enforces client-side MIME/5MB checks, and disables Upload with clear guidance when Cloudinary is unconfigured.
+  - [RestaurantDashboardPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/restaurant/RestaurantDashboardPage.jsx): Added `404` onboarding CTA, `SUSPENDED`/`REJECTED` alert banners, retry UI, and Net Payout / AOV metrics.
+  - [RestaurantProfilePage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/restaurant/RestaurantProfilePage.jsx): Added `State`, `Kitchen Phone`, `Promo Tag`, `Delivery Fee`, and `Free Above` fields, disabled `isOpen`/`isDeliveryAvailable` toggles until `APPROVED`, and disabled saving when suspended/rejected.
+  - [RestaurantCategoriesPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/restaurant/RestaurantCategoriesPage.jsx), [RestaurantMenuPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/restaurant/RestaurantMenuPage.jsx), & [RestaurantOrdersPage.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/pages/restaurant/RestaurantOrdersPage.jsx): Fixed immutable customization/add-on state updates, added remove group/option/add-on & `Required` controls, menu search/filter, mutation `onError` toasts, loading button locks, and `403`/`404` error handling.
+- **Tests:**
+  - [restaurantManagement.test.js](file:///d:/Full%20Stack%20Projects/Project%201/server/tests/restaurantManagement.test.js) and [restaurantManagement.test.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/test/restaurantManagement.test.jsx).
+
+### Cloudinary Integration Status
+- **Implemented:** Multer v2 memory storage with 5MB & JPEG/PNG/WebP filtering ([upload.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/middleware/upload.js)), Cloudinary SDK stream upload (`1600px` resize + `auto` format/quality) & ownership-scoped asset deletion on profile/dish updates ([cloudinaryService.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/services/cloudinaryService.js)), `/uploads/status` capability check, and HTTPS URL fallback in [ImageUploader.jsx](file:///d:/Full%20Stack%20Projects/Project%201/client/src/components/common/ImageUploader.jsx).
+- **Unconfigured:** `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` are unset; file upload returns HTTP `503` cleanly and partners use HTTPS image URLs until credentials are configured.
+
+### Verification & Test Results (Post-Final Edit)
+- **Backend Suite (`npm --workspace=server run test`):** `9/9` files passed, `44/44` tests passed (`restaurantManagement.test.js` `3/3`).
+- **Frontend Suite (`npm --workspace=client run test`):** `4/4` files passed, `14/14` tests passed (`restaurantManagement.test.jsx` `3/3`).
+- **Frontend Production Build (`npm --workspace=client run build`):** Passed cleanly (`dist/assets/index-BAYnht6y.js` built).
+- **Dependency Audit (`npm --workspace=server audit --omit=dev` & `npm --workspace=client audit --omit=dev`):** `0` vulnerabilities in both workspaces.
+
+### Remaining Risks & Deployment Requirements
+- **Cloudinary Live Uploads Unverified:** Real Cloudinary upload/destroy calls cannot execute without credentials; external HTTPS image URLs work reliably in the meantime.
+- **Deployment Required:** Both **Render** (backend) and **Vercel** (frontend) require commit, push to `main`, and deployment to activate Phase 6 updates. No code pushed yet (awaiting user approval).

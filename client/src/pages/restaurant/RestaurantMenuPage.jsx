@@ -1,7 +1,8 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
-import { Plus, Trash2, Edit3, Power } from 'lucide-react';
+import { Plus, Trash2, Edit3, Power, X, Search } from 'lucide-react';
 import { api, getApiErrorMessage } from '../../services/api';
 import { ImageUploader } from '../../components/common/ImageUploader';
 
@@ -23,6 +24,8 @@ export function RestaurantMenuPage() {
   const [form, setForm] = useState(EMPTY_ITEM);
   const [editingId, setEditingId] = useState(null);
   const [showForm, setShowForm] = useState(false);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('');
 
   const { data: categories = [] } = useQuery({
     queryKey: ['restaurant-categories'],
@@ -30,14 +33,22 @@ export function RestaurantMenuPage() {
       const res = await api.get('/menu/categories');
       return res.data.data.categories;
     },
+    retry: false,
   });
 
-  const { data: items = [], isLoading } = useQuery({
+  const {
+    data: items = [],
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useQuery({
     queryKey: ['restaurant-menu-items'],
     queryFn: async () => {
       const res = await api.get('/menu/my-items');
       return res.data.data.items;
     },
+    retry: false,
   });
 
   const saveMutation = useMutation({
@@ -61,9 +72,11 @@ export function RestaurantMenuPage() {
 
   const toggleMutation = useMutation({
     mutationFn: ({ id, availability }) => api.patch(`/menu/${id}/availability`, { availability }),
-    onSuccess: () => {
+    onSuccess: (res) => {
+      toast.success(res.data?.message || 'Availability updated');
       queryClient.invalidateQueries({ queryKey: ['restaurant-menu-items'] });
     },
+    onError: (err) => toast.error(getApiErrorMessage(err)),
   });
 
   const deleteMutation = useMutation({
@@ -72,6 +85,7 @@ export function RestaurantMenuPage() {
       toast.success('Dish removed');
       queryClient.invalidateQueries({ queryKey: ['restaurant-menu-items'] });
     },
+    onError: (err) => toast.error(getApiErrorMessage(err)),
   });
 
   const addCustomizationGroup = () => {
@@ -91,12 +105,35 @@ export function RestaurantMenuPage() {
     }));
   };
 
+  const filteredItems = items.filter((item) => {
+    if (categoryFilter && (item.categoryId?._id || item.categoryId) !== categoryFilter) return false;
+    if (searchTerm && !item.name.toLowerCase().includes(searchTerm.toLowerCase())) return false;
+    return true;
+  });
+
+  if (isError && error?.response?.status === 404) {
+    return (
+      <div className="card-surface p-8 text-center">
+        <p className="font-semibold text-charcoal">Complete your restaurant profile first</p>
+        <p className="mt-1 text-sm text-stone-500">
+          Set up your kitchen profile before adding dishes.
+        </p>
+        <Link to="/restaurant/profile" className="btn-primary mt-4 inline-flex">
+          Set Up Restaurant Profile
+        </Link>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="font-display text-xl font-bold text-charcoal">Menu Management</h2>
-          <p className="text-sm text-stone-500">Add dishes, portion sizes, add-ons, and availability</p>
+          <p className="text-sm text-stone-500">
+            {items.filter((i) => i.availability).length} available •{' '}
+            {items.filter((i) => !i.availability).length} sold out
+          </p>
         </div>
         <button
           type="button"
@@ -111,6 +148,33 @@ export function RestaurantMenuPage() {
           Add Menu Item
         </button>
       </div>
+
+      {!showForm && items.length > 0 && (
+        <div className="flex flex-wrap gap-3">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
+            <input
+              type="search"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Search dishes..."
+              className="input-field pl-9 py-2"
+            />
+          </div>
+          <select
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value)}
+            className="rounded-xl border border-stone-200 bg-white px-3.5 py-2 text-xs font-semibold"
+          >
+            <option value="">All Categories</option>
+            {categories.map((c) => (
+              <option key={c._id} value={c._id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {showForm && (
         <form
@@ -232,53 +296,134 @@ export function RestaurantMenuPage() {
             </div>
             {form.customizations.map((grp, gIdx) => (
               <div key={gIdx} className="rounded-xl border border-stone-200 bg-white p-3 space-y-2">
-                <div className="flex gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <input
                     value={grp.groupName}
                     onChange={(e) => {
-                      const next = [...form.customizations];
-                      next[gIdx].groupName = e.target.value;
-                      setForm({ ...form, customizations: next });
+                      const val = e.target.value;
+                      setForm((prev) => ({
+                        ...prev,
+                        customizations: prev.customizations.map((g, i) =>
+                          i === gIdx ? { ...g, groupName: val } : g
+                        ),
+                      }));
                     }}
                     placeholder="Group Name (e.g. Portion)"
-                    className="input-field py-1.5 text-xs"
+                    className="input-field min-w-[140px] flex-1 py-1.5 text-xs"
+                    required
                   />
+                  <label className="flex items-center gap-1 text-xs font-medium text-stone-600">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(grp.required)}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setForm((prev) => ({
+                          ...prev,
+                          customizations: prev.customizations.map((g, i) =>
+                            i === gIdx ? { ...g, required: checked } : g
+                          ),
+                        }));
+                      }}
+                    />
+                    Required
+                  </label>
                   <button
                     type="button"
                     onClick={() => {
-                      const next = [...form.customizations];
-                      next[gIdx].options.push({ name: '', priceDelta: 0 });
-                      setForm({ ...form, customizations: next });
+                      setForm((prev) => ({
+                        ...prev,
+                        customizations: prev.customizations.map((g, i) =>
+                          i === gIdx
+                            ? { ...g, options: [...g.options, { name: '', priceDelta: 0 }] }
+                            : g
+                        ),
+                      }));
                     }}
                     className="btn-secondary py-1 text-xs shrink-0"
                   >
                     + Option
                   </button>
+                  <button
+                    type="button"
+                    aria-label="Remove customization group"
+                    onClick={() => {
+                      setForm((prev) => ({
+                        ...prev,
+                        customizations: prev.customizations.filter((_, i) => i !== gIdx),
+                      }));
+                    }}
+                    className="rounded-lg p-1 text-stone-400 hover:text-danger"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
                 </div>
                 {grp.options.map((opt, oIdx) => (
-                  <div key={oIdx} className="flex gap-2">
+                  <div key={oIdx} className="flex items-center gap-2">
                     <input
                       value={opt.name}
                       onChange={(e) => {
-                        const next = [...form.customizations];
-                        next[gIdx].options[oIdx].name = e.target.value;
-                        setForm({ ...form, customizations: next });
+                        const val = e.target.value;
+                        setForm((prev) => ({
+                          ...prev,
+                          customizations: prev.customizations.map((g, i) =>
+                            i === gIdx
+                              ? {
+                                  ...g,
+                                  options: g.options.map((o, j) =>
+                                    j === oIdx ? { ...o, name: val } : o
+                                  ),
+                                }
+                              : g
+                          ),
+                        }));
                       }}
                       placeholder="Option (e.g. Large)"
                       className="input-field py-1.5 text-xs"
+                      required
                     />
                     <input
                       type="number"
                       min="0"
                       value={opt.priceDelta}
                       onChange={(e) => {
-                        const next = [...form.customizations];
-                        next[gIdx].options[oIdx].priceDelta = Number(e.target.value);
-                        setForm({ ...form, customizations: next });
+                        const val = Number(e.target.value);
+                        setForm((prev) => ({
+                          ...prev,
+                          customizations: prev.customizations.map((g, i) =>
+                            i === gIdx
+                              ? {
+                                  ...g,
+                                  options: g.options.map((o, j) =>
+                                    j === oIdx ? { ...o, priceDelta: val } : o
+                                  ),
+                                }
+                              : g
+                          ),
+                        }));
                       }}
                       placeholder="+₹"
                       className="input-field w-28 py-1.5 text-xs"
                     />
+                    {grp.options.length > 1 && (
+                      <button
+                        type="button"
+                        aria-label="Remove option"
+                        onClick={() => {
+                          setForm((prev) => ({
+                            ...prev,
+                            customizations: prev.customizations.map((g, i) =>
+                              i === gIdx
+                                ? { ...g, options: g.options.filter((_, j) => j !== oIdx) }
+                                : g
+                            ),
+                          }));
+                        }}
+                        className="rounded-lg p-1 text-stone-400 hover:text-danger"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -294,29 +439,47 @@ export function RestaurantMenuPage() {
               </button>
             </div>
             {form.addOns.map((a, idx) => (
-              <div key={idx} className="flex gap-2">
+              <div key={idx} className="flex items-center gap-2">
                 <input
                   value={a.name}
                   onChange={(e) => {
-                    const next = [...form.addOns];
-                    next[idx].name = e.target.value;
-                    setForm({ ...form, addOns: next });
+                    const val = e.target.value;
+                    setForm((prev) => ({
+                      ...prev,
+                      addOns: prev.addOns.map((item, i) => (i === idx ? { ...item, name: val } : item)),
+                    }));
                   }}
                   placeholder="Add-on name"
                   className="input-field py-1.5 text-xs"
+                  required
                 />
                 <input
                   type="number"
                   min="0"
                   value={a.price}
                   onChange={(e) => {
-                    const next = [...form.addOns];
-                    next[idx].price = Number(e.target.value);
-                    setForm({ ...form, addOns: next });
+                    const val = Number(e.target.value);
+                    setForm((prev) => ({
+                      ...prev,
+                      addOns: prev.addOns.map((item, i) => (i === idx ? { ...item, price: val } : item)),
+                    }));
                   }}
                   placeholder="Price ₹"
                   className="input-field w-28 py-1.5 text-xs"
                 />
+                <button
+                  type="button"
+                  aria-label="Remove add-on"
+                  onClick={() => {
+                    setForm((prev) => ({
+                      ...prev,
+                      addOns: prev.addOns.filter((_, i) => i !== idx),
+                    }));
+                  }}
+                  className="rounded-lg p-1 text-stone-400 hover:text-danger"
+                >
+                  <X className="h-4 w-4" />
+                </button>
               </div>
             ))}
           </div>
@@ -335,13 +498,22 @@ export function RestaurantMenuPage() {
       {/* Items List */}
       {isLoading ? (
         <div className="h-40 animate-pulse rounded-2xl bg-stone-200" />
-      ) : items.length === 0 ? (
+      ) : isError ? (
+        <div className="card-surface p-8 text-center">
+          <p className="font-semibold text-charcoal">Unable to load menu items.</p>
+          <button type="button" onClick={() => refetch()} className="btn-primary mt-4">
+            Retry
+          </button>
+        </div>
+      ) : filteredItems.length === 0 ? (
         <div className="card-surface p-8 text-center text-sm text-stone-500">
-          No menu items yet. Create a category first, then add dishes!
+          {items.length === 0
+            ? 'No menu items yet. Create a category first, then add dishes!'
+            : 'No dishes match your search/category filter.'}
         </div>
       ) : (
         <div className="grid gap-4 md:grid-cols-2">
-          {items.map((item) => (
+          {filteredItems.map((item) => (
             <div key={item._id} className="card-surface flex items-center justify-between gap-4 p-4">
               <div className="flex items-center gap-3.5">
                 <img

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
 import { api, getApiErrorMessage } from '../../services/api';
@@ -11,13 +12,14 @@ export function RestaurantOrdersPage() {
   const [rejectingId, setRejectingId] = useState(null);
   const [rejectReason, setRejectReason] = useState('');
 
-  const { data: orders = [], isLoading } = useQuery({
+  const { data: orders = [], isLoading, isError, error, refetch } = useQuery({
     queryKey: ['restaurant-orders', statusFilter],
     queryFn: async () => {
       const qs = statusFilter ? `?status=${statusFilter}` : '';
       const res = await api.get(`/restaurant/orders${qs}`);
       return res.data.data.orders;
     },
+    retry: false,
   });
 
   useEffect(() => {
@@ -87,6 +89,21 @@ export function RestaurantOrdersPage() {
 
       {isLoading ? (
         <div className="h-48 animate-pulse rounded-2xl bg-stone-200" />
+      ) : isError ? (
+        <div className="card-surface p-8 text-center">
+          <p className="font-semibold text-charcoal">
+            {getApiErrorMessage(error, 'Unable to load restaurant orders.')}
+          </p>
+          {error?.response?.status === 404 ? (
+            <Link to="/restaurant/profile" className="btn-primary mt-4 inline-flex">
+              Set Up Restaurant Profile
+            </Link>
+          ) : error?.response?.status !== 403 ? (
+            <button type="button" onClick={() => refetch()} className="btn-primary mt-4">
+              Retry
+            </button>
+          ) : null}
+        </div>
       ) : orders.length === 0 ? (
         <div className="card-surface p-8 text-center text-sm text-stone-500">
           No orders match the selected filter.
@@ -133,13 +150,15 @@ export function RestaurantOrdersPage() {
                   <>
                     <button
                       type="button"
+                      disabled={acceptMutation.isPending}
                       onClick={() => acceptMutation.mutate(order._id)}
-                      className="btn-primary px-4 py-2 text-xs"
+                      className="btn-primary px-4 py-2 text-xs disabled:opacity-55"
                     >
                       Accept Order
                     </button>
                     <button
                       type="button"
+                      disabled={rejectMutation.isPending}
                       onClick={() => setRejectingId(order._id)}
                       className="btn-secondary border-red-200 text-danger hover:bg-red-50 px-4 py-2 text-xs"
                     >
@@ -150,8 +169,9 @@ export function RestaurantOrdersPage() {
                 {order.orderStatus === 'RESTAURANT_ACCEPTED' && (
                   <button
                     type="button"
+                    disabled={statusMutation.isPending}
                     onClick={() => statusMutation.mutate({ id: order._id, status: 'PREPARING' })}
-                    className="btn-primary px-4 py-2 text-xs"
+                    className="btn-primary px-4 py-2 text-xs disabled:opacity-55"
                   >
                     Start Preparing
                   </button>
@@ -159,10 +179,11 @@ export function RestaurantOrdersPage() {
                 {order.orderStatus === 'PREPARING' && (
                   <button
                     type="button"
+                    disabled={statusMutation.isPending}
                     onClick={() =>
                       statusMutation.mutate({ id: order._id, status: 'READY_FOR_PICKUP' })
                     }
-                    className="btn-primary bg-success hover:bg-green-700 px-4 py-2 text-xs"
+                    className="btn-primary bg-success hover:bg-green-700 px-4 py-2 text-xs disabled:opacity-55"
                   >
                     Mark Ready for Pickup
                   </button>

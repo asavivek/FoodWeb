@@ -34,27 +34,36 @@ async function generateUniqueSlug(name) {
   return candidate;
 }
 
+const VALID_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const TIME_24H_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const HTTP_IMAGE_URL_SCHEMA = z
+  .string()
+  .trim()
+  .refine((val) => val === '' || /^https?:\/\/.+/i.test(val), {
+    message: 'Image URL must start with http:// or https://',
+  });
+
 export const createRestaurantSchema = z.object({
   restaurantName: z.string().trim().min(2).max(120),
   description: z.string().trim().max(1000).optional().default(''),
-  phone: z.string().trim().optional().default(''),
+  phone: z.string().trim().max(20).optional().default(''),
   email: z.string().trim().email().optional().or(z.literal('')),
-  cuisineTypes: z.array(z.string().trim()).optional().default([]),
+  cuisineTypes: z.array(z.string().trim().min(1).max(40)).max(15).optional().default([]),
   address: z.object({
-    addressLine: z.string().trim().min(3),
-    landmark: z.string().trim().optional().default(''),
-    city: z.string().trim().min(2),
-    state: z.string().trim().min(2),
-    postalCode: z.string().trim().min(4),
+    addressLine: z.string().trim().min(3).max(250),
+    landmark: z.string().trim().max(120).optional().default(''),
+    city: z.string().trim().min(2).max(80),
+    state: z.string().trim().min(2).max(80),
+    postalCode: z.string().trim().min(4).max(20),
   }),
   location: z
     .object({
       coordinates: z.tuple([z.number(), z.number()]),
     })
     .optional(),
-  minimumOrder: z.number().min(0).optional(),
-  estimatedDeliveryTime: z.number().min(5).max(180).optional(),
-  priceForTwo: z.number().min(0).optional(),
+  minimumOrder: z.number().min(0).max(50000).optional(),
+  estimatedDeliveryTime: z.number().int().min(5).max(180).optional(),
+  priceForTwo: z.number().min(0).max(100000).optional(),
   isPureVeg: z.boolean().optional(),
 });
 
@@ -63,22 +72,22 @@ export const updateRestaurantSchema = createRestaurantSchema.partial().extend({
   isDeliveryAvailable: z.boolean().optional(),
   promoTag: z.string().trim().max(60).optional(),
   logo: z
-    .object({ url: z.string().url().or(z.literal('')), publicId: z.string().optional().default('') })
+    .object({ url: HTTP_IMAGE_URL_SCHEMA, publicId: z.string().optional().default('') })
     .optional(),
   banner: z
-    .object({ url: z.string().url().or(z.literal('')), publicId: z.string().optional().default('') })
+    .object({ url: HTTP_IMAGE_URL_SCHEMA, publicId: z.string().optional().default('') })
     .optional(),
   operatingHours: z
     .object({
-      openTime: z.string().optional(),
-      closeTime: z.string().optional(),
-      daysOpen: z.array(z.string()).optional(),
+      openTime: z.string().regex(TIME_24H_REGEX, 'Open time must be HH:MM').optional(),
+      closeTime: z.string().regex(TIME_24H_REGEX, 'Close time must be HH:MM').optional(),
+      daysOpen: z.array(z.enum(VALID_DAYS)).optional(),
     })
     .optional(),
   deliverySettings: z
     .object({
-      baseFee: z.number().min(0).optional(),
-      freeDeliveryAbove: z.number().min(0).optional(),
+      baseFee: z.number().min(0).max(1000).optional(),
+      freeDeliveryAbove: z.number().min(0).max(50000).optional(),
       deliveryRadiusKm: z.number().min(1).max(50).optional(),
     })
     .optional(),
@@ -321,6 +330,7 @@ export const createRestaurant = asyncHandler(async (req, res) => {
     phone: req.body.phone || req.user.phone,
     email: req.body.email || req.user.email,
     approvalStatus: APPROVAL_STATUS.PENDING_APPROVAL,
+    isOpen: false,
   });
 
   return sendSuccess(res, {
@@ -334,18 +344,41 @@ export const updateRestaurant = asyncHandler(async (req, res) => {
   const restaurant = await Restaurant.findById(req.params.id);
   if (!restaurant) throw new ApiError(404, 'Restaurant not found.');
 
-  if (
-    req.user.role !== ROLES.ADMIN &&
-    restaurant.ownerId.toString() !== req.user._id.toString()
-  ) {
+  const isAdmin = req.user.role === ROLES.ADMIN;
+  if (!isAdmin && restaurant.ownerId.toString() !== req.user._id.toString()) {
     throw new ApiError(403, 'You do not have permission to update this restaurant.');
   }
 
-  // Prevent owner from overriding approvalStatus or commissionRate
+  if (
+    !isAdmin &&
+    [APPROVAL_STATUS.SUSPENDED, APPROVAL_STATUS.REJECTED].includes(restaurant.approvalStatus)
+  ) {
+    throw new ApiError(
+      403,
+      `Restaurant status is ${restaurant.approvalStatus}. Store updates are disabled.`
+    );
+  }
+
+  // Pending restaurants can prepare profile details, but cannot open for live orders until approved
+  if (
+    !isAdmin &&
+    restaurant.approvalStatus !== APPROVAL_STATUS.APPROVED &&
+    req.body.isOpen === true
+  ) {
+    throw new ApiError(
+      403,
+      'Your restaurant must be approved by an administrator before opening for orders.'
+    );
+  }
+
+  // Prevent owner from overriding approvalStatus, ratings, or commissionRate
   const updates = { ...req.body };
   delete updates.approvalStatus;
   delete updates.commissionRate;
   delete updates.ownerId;
+  delete updates.averageRating;
+  delete updates.totalReviews;
+  delete updates.slug;
 
   if (updates.logo?.publicId && restaurant.logo?.publicId && updates.logo.publicId !== restaurant.logo.publicId) {
     await deleteImage(restaurant.logo.publicId);
@@ -477,11 +510,25 @@ export const getRestaurantAnalytics = asyncHandler(async (req, res) => {
     monthRevenue: 0,
   };
 
+  const commissionRate = restaurant.commissionRate ?? 15;
+  const grossRevenue = Number(summary.totalRevenue || 0);
+  const netEarnings =
+    Math.round((grossRevenue * (1 - commissionRate / 100) + Number.EPSILON) * 100) / 100;
+  const averageOrderValue =
+    summary.completedOrders > 0
+      ? Math.round((grossRevenue / summary.completedOrders + Number.EPSILON) * 100) / 100
+      : 0;
+
   return sendSuccess(res, {
     message: 'Restaurant analytics fetched.',
     data: {
       restaurant,
-      summary,
+      summary: {
+        ...summary,
+        commissionRate,
+        netEarnings,
+        averageOrderValue,
+      },
       dailyRevenue,
       popularItems,
       statusBreakdown,

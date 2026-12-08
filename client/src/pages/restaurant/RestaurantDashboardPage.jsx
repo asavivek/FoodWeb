@@ -1,34 +1,73 @@
+import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
-import { IndianRupee, ShoppingBag, CheckCircle2, XCircle } from 'lucide-react';
+import { IndianRupee, ShoppingBag, CheckCircle2, XCircle, Wallet, Store } from 'lucide-react';
 import { api } from '../../services/api';
 import { StatusBadge } from '../../components/common/StatusBadge';
 
 export function RestaurantDashboardPage() {
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['restaurant-analytics'],
     queryFn: async () => {
       const res = await api.get('/restaurants/me/analytics');
       return res.data.data;
     },
+    retry: false,
   });
 
   if (isLoading) return <div className="h-64 animate-pulse rounded-2xl bg-stone-200" />;
 
+  if (isError) {
+    if (error?.response?.status === 404) {
+      return (
+        <div className="card-surface p-8 text-center">
+          <Store className="mx-auto h-12 w-12 text-primary" />
+          <h2 className="mt-3 font-display text-xl font-bold text-charcoal">
+            Complete Your Restaurant Onboarding
+          </h2>
+          <p className="mt-1 text-sm text-stone-500">
+            Create your restaurant profile to start managing menus and receiving live orders.
+          </p>
+          <Link to="/restaurant/profile" className="btn-primary mt-5 inline-flex">
+            Set Up Restaurant Profile
+          </Link>
+        </div>
+      );
+    }
+    return (
+      <div className="card-surface p-8 text-center">
+        <p className="font-semibold text-charcoal">Unable to load restaurant analytics.</p>
+        <button type="button" onClick={() => refetch()} className="btn-primary mt-4">
+          Retry
+        </button>
+      </div>
+    );
+  }
+
   const { restaurant, summary, dailyRevenue, popularItems } = data || {};
+  const isSuspendedOrRejected = ['SUSPENDED', 'REJECTED'].includes(restaurant?.approvalStatus);
 
   return (
     <div className="space-y-6">
       {restaurant?.approvalStatus !== 'APPROVED' && (
-        <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
-          Your restaurant status is <StatusBadge status={restaurant?.approvalStatus} />. You will begin receiving live customer orders once an administrator approves your profile.
+        <div
+          className={`rounded-2xl border p-4 text-sm ${
+            isSuspendedOrRejected
+              ? 'border-red-200 bg-red-50 text-danger'
+              : 'border-amber-200 bg-amber-50 text-amber-900'
+          }`}
+        >
+          Your restaurant status is <StatusBadge status={restaurant?.approvalStatus} />.{' '}
+          {isSuspendedOrRejected
+            ? 'Store operations and menu changes are currently disabled. Contact support for review.'
+            : 'You can prepare your profile and menu now; live orders start once an administrator approves your kitchen.'}
         </div>
       )}
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
         <div className="card-surface p-5">
           <div className="flex items-center justify-between text-stone-500">
-            <span className="text-xs font-bold uppercase">Today's Revenue</span>
+            <span className="text-xs font-bold uppercase">Today&apos;s Revenue</span>
             <IndianRupee className="h-4 w-4 text-primary" />
           </div>
           <p className="mt-2 font-display text-2xl font-extrabold text-charcoal">
@@ -46,11 +85,26 @@ export function RestaurantDashboardPage() {
         </div>
         <div className="card-surface p-5">
           <div className="flex items-center justify-between text-stone-500">
+            <span className="text-xs font-bold uppercase">Net Payout</span>
+            <Wallet className="h-4 w-4 text-success" />
+          </div>
+          <p className="mt-2 font-display text-2xl font-extrabold text-charcoal">
+            ₹{(summary?.netEarnings || 0).toFixed(0)}
+          </p>
+          <p className="mt-0.5 text-[11px] text-stone-400">
+            After {summary?.commissionRate ?? 15}% platform fee
+          </p>
+        </div>
+        <div className="card-surface p-5">
+          <div className="flex items-center justify-between text-stone-500">
             <span className="text-xs font-bold uppercase">Completed Orders</span>
             <CheckCircle2 className="h-4 w-4 text-success" />
           </div>
           <p className="mt-2 font-display text-2xl font-extrabold text-charcoal">
             {summary?.completedOrders || 0}
+          </p>
+          <p className="mt-0.5 text-[11px] text-stone-400">
+            Avg ₹{(summary?.averageOrderValue || 0).toFixed(0)} / order
           </p>
         </div>
         <div className="card-surface p-5">

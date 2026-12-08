@@ -43,20 +43,36 @@ export const listRestaurantOrders = asyncHandler(async (req, res) => {
   const restaurant = await Restaurant.findOne({ ownerId: req.user._id });
   if (!restaurant) throw new ApiError(404, 'Restaurant profile not found.');
 
+  if ([APPROVAL_STATUS.SUSPENDED, APPROVAL_STATUS.REJECTED].includes(restaurant.approvalStatus)) {
+    throw new ApiError(
+      403,
+      `Restaurant status is ${restaurant.approvalStatus}. Live order operations are suspended.`
+    );
+  }
+
   const filter = { restaurantId: restaurant._id };
-  if (req.query.status) {
+  if (req.query.status && Object.values(ORDER_STATUS).includes(req.query.status)) {
     filter.orderStatus = req.query.status;
   }
 
-  const orders = await Order.find(filter)
-    .populate('customerId', 'name phone')
-    .populate('deliveryPartnerId', 'name phone deliveryProfile.vehicleType')
-    .sort({ createdAt: -1 })
-    .limit(50);
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
+  const skip = (page - 1) * limit;
+
+  const [orders, total] = await Promise.all([
+    Order.find(filter)
+      .populate('customerId', 'name phone')
+      .populate('deliveryPartnerId', 'name phone deliveryProfile.vehicleType')
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit),
+    Order.countDocuments(filter),
+  ]);
 
   return sendSuccess(res, {
     message: 'Restaurant orders fetched.',
-    data: { orders },
+    data: { orders, approvalStatus: restaurant.approvalStatus },
+    meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
   });
 });
 
