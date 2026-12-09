@@ -23,7 +23,11 @@ import {
   SOCKET_EVENTS,
 } from '../utils/constants.js';
 import { recordActivity } from '../services/activityLogService.js';
-import { createNotification } from '../services/notificationService.js';
+import {
+  createNotification,
+  resolveRestaurantOwnerRecipient,
+  resolveUserRecipient,
+} from '../services/notificationService.js';
 import { getPlatformSettings } from '../services/pricingService.js';
 import { runWithOptionalTransaction } from '../config/db.js';
 import { disconnectUserSockets, syncDeliveryPartnerRoom } from '../sockets/index.js';
@@ -249,16 +253,48 @@ export const updateUserStatus = asyncHandler(async (req, res) => {
     throw new ApiError(400, 'Invalid account status.');
   }
 
-  const user = await User.findByIdAndUpdate(
-    req.params.id,
+  const user = await User.findOneAndUpdate(
+    { _id: req.params.id, accountStatus: { $ne: accountStatus } },
     { $set: { accountStatus } },
     { new: true }
   );
-  if (!user) throw new ApiError(404, 'User not found.');
+  if (!user) {
+    const existing = await User.findById(req.params.id);
+    if (!existing) throw new ApiError(404, 'User not found.');
+    if (accountStatus === ACCOUNT_STATUS.SUSPENDED) {
+      disconnectUserSockets(existing._id);
+    }
+    return sendSuccess(res, {
+      message: `User account marked as ${accountStatus}.`,
+      data: { user: existing.toSafeJSON() },
+    });
+  }
 
   if (accountStatus === ACCOUNT_STATUS.SUSPENDED) {
     disconnectUserSockets(user._id);
   }
+
+  await createNotification({
+    userId: user._id,
+    title: `Account Status Updated: ${accountStatus}`,
+    message:
+      accountStatus === ACCOUNT_STATUS.SUSPENDED
+        ? 'Your FoodWeb account has been suspended by an administrator.'
+        : `Your FoodWeb account status is now ${accountStatus}.`,
+    category: 'SYSTEM',
+    relatedUrl: '/login',
+    emailTo: user.email,
+    recipientName: user.name,
+    dedupeKey: `account_security:status:${user._id.toString()}:${accountStatus}:${new Date(
+      user.updatedAt || Date.now()
+    ).getTime()}`,
+    templateKey: 'ACCOUNT_SECURITY',
+    templateData: {
+      eventType: `USER_STATUS_${accountStatus}`,
+      accountStatus,
+      reason: req.body?.reason || '',
+    },
+  });
 
   await recordActivity({
     actorId: req.user._id,
@@ -293,8 +329,8 @@ export const approveRestaurant = asyncHandler(async (req, res) => {
     throw new ApiError(400, 'Invalid approval status.');
   }
 
-  const restaurant = await Restaurant.findByIdAndUpdate(
-    req.params.id,
+  const restaurant = await Restaurant.findOneAndUpdate(
+    { _id: req.params.id, approvalStatus: { $ne: status } },
     {
       $set: {
         approvalStatus: status,
@@ -303,8 +339,16 @@ export const approveRestaurant = asyncHandler(async (req, res) => {
     },
     { new: true }
   );
-  if (!restaurant) throw new ApiError(404, 'Restaurant not found.');
+  if (!restaurant) {
+    const existing = await Restaurant.findById(req.params.id);
+    if (!existing) throw new ApiError(404, 'Restaurant not found.');
+    return sendSuccess(res, {
+      message: `Restaurant ${status.toLowerCase()}.`,
+      data: { restaurant: existing },
+    });
+  }
 
+  const ownerRecipient = await resolveRestaurantOwnerRecipient(restaurant);
   await createNotification({
     userId: restaurant.ownerId,
     title: `Restaurant ${status === APPROVAL_STATUS.APPROVED ? 'Approved' : 'Rejected'}`,
@@ -314,6 +358,17 @@ export const approveRestaurant = asyncHandler(async (req, res) => {
         : `${restaurant.restaurantName} approval was declined: ${req.body?.reason || 'Contact support'}`,
     category: 'SYSTEM',
     relatedUrl: '/restaurant/dashboard',
+    emailTo: ownerRecipient.email,
+    recipientName: ownerRecipient.name,
+    dedupeKey: `partner_status:restaurant:${restaurant._id.toString()}:${status}:${new Date(
+      restaurant.updatedAt || Date.now()
+    ).getTime()}`,
+    templateKey: 'PARTNER_APPROVAL',
+    templateData: {
+      restaurantName: restaurant.restaurantName,
+      approvalStatus: status,
+      reason: req.body?.reason || '',
+    },
   });
 
   await recordActivity({
@@ -332,14 +387,39 @@ export const approveRestaurant = asyncHandler(async (req, res) => {
 });
 
 export const suspendRestaurant = asyncHandler(async (req, res) => {
-  const restaurant = await Restaurant.findByIdAndUpdate(
-    req.params.id,
+  const restaurant = await Restaurant.findOneAndUpdate(
+    { _id: req.params.id, approvalStatus: { $ne: APPROVAL_STATUS.SUSPENDED } },
     { $set: { approvalStatus: APPROVAL_STATUS.SUSPENDED, isOpen: false } },
     { new: true }
   );
-  if (!restaurant) throw new ApiError(404, 'Restaurant not found.');
+  if (!restaurant) {
+    const existing = await Restaurant.findById(req.params.id);
+    if (!existing) throw new ApiError(404, 'Restaurant not found.');
+    disconnectUserSockets(existing.ownerId);
+    return sendSuccess(res, { message: 'Restaurant suspended.', data: { restaurant: existing } });
+  }
 
   disconnectUserSockets(restaurant.ownerId);
+
+  const ownerRecipient = await resolveRestaurantOwnerRecipient(restaurant);
+  await createNotification({
+    userId: restaurant.ownerId,
+    title: 'Restaurant Suspended',
+    message: `${restaurant.restaurantName} has been suspended from live orders.`,
+    category: 'SYSTEM',
+    relatedUrl: '/restaurant/dashboard',
+    emailTo: ownerRecipient.email,
+    recipientName: ownerRecipient.name,
+    dedupeKey: `partner_status:restaurant:${restaurant._id.toString()}:SUSPENDED:${new Date(
+      restaurant.updatedAt || Date.now()
+    ).getTime()}`,
+    templateKey: 'PARTNER_APPROVAL',
+    templateData: {
+      restaurantName: restaurant.restaurantName,
+      approvalStatus: APPROVAL_STATUS.SUSPENDED,
+      reason: req.body?.reason || 'Restaurant suspended by administrator.',
+    },
+  });
 
   await recordActivity({
     actorId: req.user._id,
@@ -380,7 +460,11 @@ export const updateDeliveryPartnerApproval = asyncHandler(async (req, res) => {
   }
 
   const partner = await User.findOneAndUpdate(
-    { _id: req.params.id, role: ROLES.DELIVERY },
+    {
+      _id: req.params.id,
+      role: ROLES.DELIVERY,
+      'deliveryProfile.approvalStatus': { $ne: status },
+    },
     {
       $set: {
         'deliveryProfile.approvalStatus': status,
@@ -390,7 +474,18 @@ export const updateDeliveryPartnerApproval = asyncHandler(async (req, res) => {
     },
     { new: true }
   );
-  if (!partner) throw new ApiError(404, 'Delivery partner not found.');
+  if (!partner) {
+    const existing = await User.findOne({ _id: req.params.id, role: ROLES.DELIVERY });
+    if (!existing) throw new ApiError(404, 'Delivery partner not found.');
+    await syncDeliveryPartnerRoom(existing._id, status);
+    if (status === APPROVAL_STATUS.SUSPENDED) {
+      disconnectUserSockets(existing._id);
+    }
+    return sendSuccess(res, {
+      message: `Delivery partner marked as ${status}.`,
+      data: { partner: existing.toSafeJSON() },
+    });
+  }
 
   await syncDeliveryPartnerRoom(partner._id, status);
   if (status === APPROVAL_STATUS.SUSPENDED) {
@@ -406,6 +501,16 @@ export const updateDeliveryPartnerApproval = asyncHandler(async (req, res) => {
         : `Your delivery partner status was updated to ${status}.`,
     category: 'SYSTEM',
     relatedUrl: '/delivery/dashboard',
+    emailTo: partner.email,
+    recipientName: partner.name,
+    dedupeKey: `partner_status:delivery:${partner._id.toString()}:${status}:${new Date(
+      partner.updatedAt || Date.now()
+    ).getTime()}`,
+    templateKey: 'PARTNER_APPROVAL',
+    templateData: {
+      approvalStatus: status,
+      reason: reason || '',
+    },
   });
 
   await recordActivity({
@@ -519,6 +624,7 @@ export const updateAdminOrderStatus = asyncHandler(async (req, res) => {
     return updatedOrder;
   });
 
+  const customerRecipient = await resolveUserRecipient(order.customerId);
   await createNotification({
     userId: order.customerId,
     title: 'Order Status Updated',
@@ -526,6 +632,16 @@ export const updateAdminOrderStatus = asyncHandler(async (req, res) => {
     category: 'SYSTEM',
     relatedOrderId: order._id,
     relatedUrl: `/account/orders/${order._id}`,
+    emailTo: customerRecipient.email,
+    recipientName: customerRecipient.name,
+    dedupeKey: `order_status:${order._id.toString()}:${status}:admin`,
+    templateKey: 'ORDER_STATUS_UPDATE',
+    templateData: {
+      orderNumber: order.orderNumber,
+      orderStatus: status,
+      total: order.total,
+      reason: createdRefund ? `${reason} (Refund of ₹${order.total} queued)` : reason,
+    },
   });
 
   await recordActivity({
@@ -636,6 +752,7 @@ export const updateAdminTicket = asyncHandler(async (req, res) => {
   const ticket = await SupportTicket.findById(req.params.id);
   if (!ticket) throw new ApiError(404, 'Ticket not found.');
 
+  const previousStatus = ticket.status;
   if (req.body.status) {
     ticket.status = req.body.status;
     if (req.body.status === 'RESOLVED' || req.body.status === 'CLOSED') {
@@ -652,6 +769,42 @@ export const updateAdminTicket = asyncHandler(async (req, res) => {
   }
   ticket.assignedAdminId = req.user._id;
   await ticket.save();
+
+  const statusChanged = Boolean(req.body.status && req.body.status !== previousStatus);
+  const hasReply = Boolean(req.body.reply);
+  if (hasReply || statusChanged) {
+    const [ownerRecipient, orderDoc] = await Promise.all([
+      resolveUserRecipient(ticket.userId),
+      ticket.orderId ? Order.findById(ticket.orderId).select('orderNumber').catch(() => null) : null,
+    ]);
+    const latestMsg = hasReply ? ticket.messages[ticket.messages.length - 1] : null;
+    const ticketDedupeKey = latestMsg?._id
+      ? `support_reply:${ticket._id.toString()}:${latestMsg._id.toString()}`
+      : `support_status:${ticket._id.toString()}:${ticket.status}:${new Date(
+          ticket.updatedAt || Date.now()
+        ).getTime()}`;
+
+    await createNotification({
+      userId: ticket.userId,
+      title: `Support Ticket ${ticket.ticketNumber} Updated`,
+      message: hasReply
+        ? `Support team replied on ticket ${ticket.ticketNumber}.`
+        : `Ticket ${ticket.ticketNumber} status is now ${ticket.status.replace(/_/g, ' ')}.`,
+      category: 'SYSTEM',
+      relatedOrderId: ticket.orderId || null,
+      relatedUrl: '/contact',
+      emailTo: ownerRecipient.email,
+      recipientName: ownerRecipient.name,
+      dedupeKey: ticketDedupeKey,
+      templateKey: 'SUPPORT_UPDATE',
+      templateData: {
+        ticketNumber: ticket.ticketNumber,
+        ticketStatus: ticket.status,
+        ...(orderDoc?.orderNumber ? { orderNumber: orderDoc.orderNumber } : {}),
+        reason: req.body.reply || `Status updated to ${ticket.status.replace(/_/g, ' ')}`,
+      },
+    });
+  }
 
   return sendSuccess(res, { message: 'Support ticket updated.', data: { ticket } });
 });

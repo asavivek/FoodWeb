@@ -594,7 +594,7 @@ function buildSupportUpdateTemplate({ recipientName, subject, templateData = {} 
       { label: 'Notes', value: templateData.reason },
     ],
     ctaLabel: templateData.ctaLabel || 'View Support Tickets',
-    ctaUrl: resolveSafeEmailCtaUrl(templateData.ctaPath || '/account/support'),
+    ctaUrl: resolveSafeEmailCtaUrl(templateData.ctaPath || '/contact'),
   });
 }
 

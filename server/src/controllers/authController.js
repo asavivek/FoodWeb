@@ -334,6 +334,25 @@ export const changePassword = asyncHandler(async (req, res) => {
 
   setAuthCookies(res, accessToken, refreshToken);
 
+  await enqueueEmail({
+    dedupeKey: `security:password_changed:${user._id.toString()}:${new Date(
+      user.updatedAt || Date.now()
+    ).getTime()}`,
+    templateKey: 'ACCOUNT_SECURITY',
+    recipientUserId: user._id,
+    recipientEmail: user.email,
+    recipientName: user.name,
+    subject: 'Your FoodWeb password was changed',
+    templateData: {
+      title: 'Password Changed',
+      message:
+        'Your FoodWeb account password was updated and all previous sessions have been signed out.',
+      eventType: 'PASSWORD_CHANGED',
+      accountStatus: user.accountStatus,
+      ctaPath: '/login',
+    },
+  }).catch(() => ({ queued: false }));
+
   await recordActivity({
     actorId: user._id,
     actorRole: user.role,
@@ -568,6 +587,25 @@ export const resetPassword = asyncHandler(async (req, res) => {
 
     return targetUser;
   });
+
+  await enqueueEmail({
+    dedupeKey: `security:password_reset_completed:${user._id.toString()}:${new Date(
+      user.updatedAt || Date.now()
+    ).getTime()}`,
+    templateKey: 'ACCOUNT_SECURITY',
+    recipientUserId: user._id,
+    recipientEmail: user.email,
+    recipientName: user.name,
+    subject: 'Your FoodWeb password was reset',
+    templateData: {
+      title: 'Password Reset Completed',
+      message:
+        'Your FoodWeb password was reset successfully and all previous sessions have been revoked.',
+      eventType: 'PASSWORD_RESET_COMPLETED',
+      accountStatus: user.accountStatus,
+      ctaPath: '/login',
+    },
+  }).catch(() => ({ queued: false }));
 
   await recordActivity({
     actorId: user._id,

@@ -20,7 +20,10 @@ import {
   SOCKET_EVENTS,
 } from '../utils/constants.js';
 import { calculateCartTotals, resolveMenuItemSelections } from '../services/pricingService.js';
-import { createNotification } from '../services/notificationService.js';
+import {
+  createNotification,
+  resolveRestaurantOwnerRecipient,
+} from '../services/notificationService.js';
 import { emitToOrder } from '../sockets/index.js';
 import { DeliveryAssignment } from '../models/DeliveryAssignment.js';
 import {
@@ -333,6 +336,7 @@ export const createOrder = asyncHandler(async (req, res) => {
   }
 
   // Notifications & Real-Time Broadcast
+  const ownerRecipient = await resolveRestaurantOwnerRecipient(restaurant);
   await Promise.all([
     createNotification({
       userId: req.user._id,
@@ -360,6 +364,17 @@ export const createOrder = asyncHandler(async (req, res) => {
       category: 'ORDER_CONFIRMATION',
       relatedOrderId: order._id,
       relatedUrl: `/restaurant/orders/${order._id}`,
+      emailTo: ownerRecipient.email,
+      recipientName: ownerRecipient.name,
+      dedupeKey: `order_placed:${order._id.toString()}:restaurant`,
+      templateKey: 'RESTAURANT_NEW_ORDER',
+      templateData: {
+        orderId: order._id.toString(),
+        orderNumber: order.orderNumber,
+        restaurantName: restaurant.restaurantName,
+        total: order.total,
+        paymentMethod: order.paymentMethod,
+      },
     }),
   ]);
 
@@ -529,17 +544,56 @@ export const cancelOrder = asyncHandler(async (req, res) => {
     return updatedOrder;
   });
 
-  const restaurant = await Restaurant.findById(order.restaurantId);
-  if (restaurant) {
-    await createNotification({
-      userId: restaurant.ownerId,
+  const restaurant = await Restaurant.findById(order.restaurantId).catch(() => null);
+  const cancelTasks = [
+    createNotification({
+      userId: req.user._id,
       title: 'Order Cancelled',
-      message: `Order ${order.orderNumber} was cancelled by the customer.`,
+      message: refund
+        ? `Your order ${order.orderNumber} was cancelled. Refund of ₹${order.total} has been queued.`
+        : `Your order ${order.orderNumber} has been cancelled.`,
       category: 'ORDER_REJECTED',
       relatedOrderId: order._id,
-      relatedUrl: `/restaurant/orders/${order._id}`,
-    });
+      relatedUrl: `/account/orders/${order._id}`,
+      emailTo: req.user.email,
+      recipientName: req.user.name,
+      dedupeKey: `order_status:${order._id.toString()}:CANCELLED:customer`,
+      templateKey: 'ORDER_STATUS_UPDATE',
+      templateData: {
+        orderNumber: order.orderNumber,
+        restaurantName: restaurant?.restaurantName || '',
+        orderStatus: ORDER_STATUS.CANCELLED,
+        total: order.total,
+        reason: refund ? `${reason} (Refund of ₹${order.total} queued)` : reason,
+      },
+    }),
+  ];
+
+  if (restaurant) {
+    const ownerRecipient = await resolveRestaurantOwnerRecipient(restaurant);
+    cancelTasks.push(
+      createNotification({
+        userId: restaurant.ownerId,
+        title: 'Order Cancelled',
+        message: `Order ${order.orderNumber} was cancelled by the customer.`,
+        category: 'ORDER_REJECTED',
+        relatedOrderId: order._id,
+        relatedUrl: `/restaurant/orders/${order._id}`,
+        emailTo: ownerRecipient.email,
+        recipientName: ownerRecipient.name,
+        dedupeKey: `order_status:${order._id.toString()}:CANCELLED:restaurant`,
+        templateKey: 'ORDER_STATUS_UPDATE',
+        templateData: {
+          orderNumber: order.orderNumber,
+          restaurantName: restaurant.restaurantName,
+          orderStatus: ORDER_STATUS.CANCELLED,
+          total: order.total,
+          reason,
+        },
+      })
+    );
   }
+  await Promise.all(cancelTasks);
 
   emitCommittedOrderLifecycle(order, SOCKET_EVENTS.ORDER_CANCELLED, { reason });
 

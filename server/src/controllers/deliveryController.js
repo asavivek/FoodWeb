@@ -17,7 +17,11 @@ import {
   ROLES,
   SOCKET_EVENTS,
 } from '../utils/constants.js';
-import { createNotification } from '../services/notificationService.js';
+import {
+  createNotification,
+  resolveRestaurantOwnerRecipient,
+  resolveUserRecipient,
+} from '../services/notificationService.js';
 import {
   emitDeliveryAssignmentOffer,
   emitToOrder,
@@ -559,7 +563,15 @@ export const failDelivery = asyncHandler(async (req, res) => {
     return updatedOrder;
   });
 
-  const restaurant = await Restaurant.findById(order.restaurantId).select('ownerId restaurantName');
+  const restaurant = await Restaurant.findById(order.restaurantId)
+    .select('ownerId restaurantName email')
+    .catch(() => null);
+  const [customerRecipient, ownerRecipient] = await Promise.all([
+    resolveUserRecipient(order.customerId),
+    resolveRestaurantOwnerRecipient(restaurant),
+  ]);
+  const customerFailReason = refund ? `${reason} (Refund of ₹${order.total} queued)` : reason;
+
   await Promise.all([
     createNotification({
       userId: order.customerId,
@@ -568,6 +580,17 @@ export const failDelivery = asyncHandler(async (req, res) => {
       category: 'SYSTEM',
       relatedOrderId: order._id,
       relatedUrl: `/account/orders/${order._id}`,
+      emailTo: customerRecipient.email,
+      recipientName: customerRecipient.name,
+      dedupeKey: `order_status:${order._id.toString()}:DELIVERY_FAILED:customer`,
+      templateKey: 'ORDER_STATUS_UPDATE',
+      templateData: {
+        orderNumber: order.orderNumber,
+        restaurantName: restaurant?.restaurantName || '',
+        orderStatus: ORDER_STATUS.DELIVERY_FAILED,
+        total: order.total,
+        reason: customerFailReason,
+      },
     }),
     restaurant?.ownerId
       ? createNotification({
@@ -577,6 +600,17 @@ export const failDelivery = asyncHandler(async (req, res) => {
           category: 'SYSTEM',
           relatedOrderId: order._id,
           relatedUrl: `/restaurant/orders/${order._id}`,
+          emailTo: ownerRecipient.email,
+          recipientName: ownerRecipient.name,
+          dedupeKey: `order_status:${order._id.toString()}:DELIVERY_FAILED:restaurant`,
+          templateKey: 'ORDER_STATUS_UPDATE',
+          templateData: {
+            orderNumber: order.orderNumber,
+            restaurantName: restaurant.restaurantName,
+            orderStatus: ORDER_STATUS.DELIVERY_FAILED,
+            total: order.total,
+            reason,
+          },
         })
       : Promise.resolve(),
   ]);
@@ -783,6 +817,11 @@ export const updateDeliveryOrderStatus = asyncHandler(async (req, res) => {
     emitToOrder(order, SOCKET_EVENTS.DELIVERY_DELIVERED, deliveredPayload);
     emitToOrder(order, SOCKET_EVENTS.ORDER_STATUS, deliveredPayload);
 
+    const [customerRecipient, restDoc] = await Promise.all([
+      resolveUserRecipient(order.customerId),
+      Restaurant.findById(order.restaurantId).select('restaurantName').catch(() => null),
+    ]);
+
     await createNotification({
       userId: order.customerId,
       title: 'Order Delivered!',
@@ -790,6 +829,16 @@ export const updateDeliveryOrderStatus = asyncHandler(async (req, res) => {
       category: 'DELIVERY_COMPLETION',
       relatedOrderId: order._id,
       relatedUrl: `/account/orders/${order._id}`,
+      emailTo: customerRecipient.email,
+      recipientName: customerRecipient.name,
+      dedupeKey: `order_status:${order._id.toString()}:DELIVERED`,
+      templateKey: 'ORDER_STATUS_UPDATE',
+      templateData: {
+        orderNumber: order.orderNumber,
+        restaurantName: restDoc?.restaurantName || '',
+        orderStatus: ORDER_STATUS.DELIVERED,
+        total: order.total,
+      },
     });
   }
 

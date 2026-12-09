@@ -20,7 +20,7 @@ import {
   verifyRazorpayPaymentSignature,
   verifyRazorpayWebhookSignature,
 } from '../services/razorpayService.js';
-import { createNotification } from '../services/notificationService.js';
+import { createNotification, resolveUserRecipient } from '../services/notificationService.js';
 import { recordActivity } from '../services/activityLogService.js';
 import { env } from '../config/env.js';
 import { runWithOptionalTransaction } from '../config/db.js';
@@ -288,7 +288,7 @@ export const verifyPayment = asyncHandler(async (req, res) => {
       reason: 'HMAC signature mismatch',
     });
 
-    await Payment.findOneAndUpdate(
+    const previousPaymentDoc = await Payment.findOneAndUpdate(
       { _id: payment._id, paymentStatus: { $nin: ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'] } },
       {
         $set: {
@@ -316,6 +316,27 @@ export const verifyPayment = asyncHandler(async (req, res) => {
       { new: true }
     );
     if (failedOrder) {
+      if (previousPaymentDoc?.paymentStatus === 'CREATED') {
+        await createNotification({
+          userId: req.user._id,
+          title: 'Payment Failed',
+          message: `Online payment verification failed for order ${failedOrder.orderNumber}. You can retry payment from your order page.`,
+          category: 'PAYMENT_CONFIRMATION',
+          relatedOrderId: failedOrder._id,
+          relatedUrl: `/account/orders/${failedOrder._id}`,
+          emailTo: req.user.email,
+          recipientName: req.user.name,
+          dedupeKey: `payment_failed:${payment._id.toString()}`,
+          templateKey: 'PAYMENT_UPDATE',
+          templateData: {
+            orderNumber: failedOrder.orderNumber,
+            total: failedOrder.total,
+            paymentMethod: failedOrder.paymentMethod,
+            paymentStatus: PAYMENT_STATUS.FAILED,
+            reason: 'Signature verification failed',
+          },
+        });
+      }
       emitCommittedOrderLifecycle(failedOrder, SOCKET_EVENTS.ORDER_STATUS);
     }
     throw new ApiError(400, 'Payment signature verification failed.');
@@ -394,6 +415,16 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     category: 'PAYMENT_CONFIRMATION',
     relatedOrderId: updatedOrder._id,
     relatedUrl: `/account/orders/${updatedOrder._id}`,
+    emailTo: req.user.email,
+    recipientName: req.user.name,
+    dedupeKey: `payment_captured:${updatedOrder._id.toString()}`,
+    templateKey: 'PAYMENT_UPDATE',
+    templateData: {
+      orderNumber: updatedOrder.orderNumber,
+      total: updatedOrder.total,
+      paymentMethod: updatedOrder.paymentMethod,
+      paymentStatus: PAYMENT_STATUS.PAID,
+    },
   });
 
   emitCommittedOrderLifecycle(updatedOrder, SOCKET_EVENTS.ORDER_STATUS);
@@ -573,6 +604,31 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
     });
 
     if (updatedOrder) {
+      const customerRecipient = await resolveUserRecipient(updatedOrder.customerId);
+      const isLateClosureRefund = updatedOrder.paymentStatus === PAYMENT_STATUS.REFUND_PENDING;
+      await createNotification({
+        userId: updatedOrder.customerId,
+        title: isLateClosureRefund ? 'Payment Captured (Refund Queued)' : 'Payment Confirmed',
+        message: isLateClosureRefund
+          ? `Payment of ₹${updatedOrder.total} for closed order ${updatedOrder.orderNumber} was captured and queued for refund.`
+          : `Your payment of ₹${updatedOrder.total} for order ${updatedOrder.orderNumber} has been confirmed.`,
+        category: 'PAYMENT_CONFIRMATION',
+        relatedOrderId: updatedOrder._id,
+        relatedUrl: `/account/orders/${updatedOrder._id}`,
+        emailTo: customerRecipient.email,
+        recipientName: customerRecipient.name,
+        dedupeKey: `payment_captured:${updatedOrder._id.toString()}`,
+        templateKey: 'PAYMENT_UPDATE',
+        templateData: {
+          orderNumber: updatedOrder.orderNumber,
+          total: updatedOrder.total,
+          paymentMethod: updatedOrder.paymentMethod,
+          paymentStatus: updatedOrder.paymentStatus,
+          ...(isLateClosureRefund
+            ? { reason: 'Late capture after order closure; automatic refund queued.' }
+            : {}),
+        },
+      });
       emitCommittedOrderLifecycle(updatedOrder, SOCKET_EVENTS.ORDER_STATUS);
     }
   } else if (eventType === 'payment.failed' && paymentEntity?.order_id) {
@@ -620,6 +676,26 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
             { new: true }
           );
           if (updatedOrder) {
+            const customerRecipient = await resolveUserRecipient(updatedOrder.customerId);
+            await createNotification({
+              userId: updatedOrder.customerId,
+              title: 'Payment Failed',
+              message: `Your online payment for order ${updatedOrder.orderNumber} failed. Please retry payment to proceed.`,
+              category: 'PAYMENT_CONFIRMATION',
+              relatedOrderId: updatedOrder._id,
+              relatedUrl: `/account/orders/${updatedOrder._id}`,
+              emailTo: customerRecipient.email,
+              recipientName: customerRecipient.name,
+              dedupeKey: `payment_failed:${failedPayment._id.toString()}`,
+              templateKey: 'PAYMENT_UPDATE',
+              templateData: {
+                orderNumber: updatedOrder.orderNumber,
+                total: updatedOrder.total,
+                paymentMethod: updatedOrder.paymentMethod,
+                paymentStatus: PAYMENT_STATUS.FAILED,
+                reason,
+              },
+            });
             emitCommittedOrderLifecycle(updatedOrder, SOCKET_EVENTS.ORDER_STATUS);
           }
         }
@@ -638,6 +714,7 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
           { $addToSet: { processedWebhookIds: dedupeKey } }
         );
       } else {
+        let webhookRefundMeta = null;
         const webhookOrder = await runWithOptionalTransaction(async (session) => {
           const sessionOpts = session ? { session } : {};
           const freshPayment = await Payment.findById(payment._id, null, sessionOpts);
@@ -691,7 +768,7 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
           if (!currentOrder) return null;
 
           if (existingRefund) {
-            await Refund.findByIdAndUpdate(
+            const updatedRefundDoc = await Refund.findByIdAndUpdate(
               existingRefund._id,
               {
                 $set: {
@@ -710,10 +787,17 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
                   },
                 },
               },
-              sessionOpts
+              { new: true, ...sessionOpts }
             );
+            webhookRefundMeta = {
+              refundId: updatedRefundDoc._id.toString(),
+              appliedAmount,
+              isFull,
+              partialCount: updatedRefundDoc.partialRefunds?.length || 1,
+              providerRefundId: refundEntity.id || '',
+            };
           } else {
-            await Refund.create(
+            const [createdRefundDoc] = await Refund.create(
               [
                 {
                   orderId: freshPayment.orderId,
@@ -738,6 +822,13 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
               ],
               sessionOpts
             );
+            webhookRefundMeta = {
+              refundId: createdRefundDoc._id.toString(),
+              appliedAmount,
+              isFull,
+              partialCount: createdRefundDoc.partialRefunds?.length || 1,
+              providerRefundId: refundEntity.id || '',
+            };
           }
 
           await Transaction.findOneAndUpdate(
@@ -780,6 +871,28 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
         });
 
         if (webhookOrder) {
+          const customerRecipient = await resolveUserRecipient(webhookOrder.customerId);
+          const refundDedupeKey = webhookRefundMeta?.providerRefundId
+            ? `refund_processed:${webhookRefundMeta.providerRefundId}`
+            : `refund_processed:${webhookRefundMeta?.refundId || webhookOrder._id.toString()}:part:${webhookRefundMeta?.partialCount || 1}`;
+          await createNotification({
+            userId: webhookOrder.customerId,
+            title: webhookRefundMeta?.isFull ? 'Refund Processed' : 'Partial Refund Processed',
+            message: `Your refund of ₹${webhookRefundMeta?.appliedAmount ?? webhookOrder.total} for order ${webhookOrder.orderNumber} has been processed.`,
+            category: 'REFUND_UPDATE',
+            relatedOrderId: webhookOrder._id,
+            relatedUrl: `/account/orders/${webhookOrder._id}`,
+            emailTo: customerRecipient.email,
+            recipientName: customerRecipient.name,
+            dedupeKey: refundDedupeKey,
+            templateKey: 'REFUND_UPDATE',
+            templateData: {
+              orderNumber: webhookOrder.orderNumber,
+              refundAmount: webhookRefundMeta?.appliedAmount ?? webhookOrder.total,
+              paymentStatus: webhookRefundMeta?.isFull ? 'REFUNDED' : 'PARTIALLY_REFUNDED',
+              reason: 'Refund confirmed via payment gateway',
+            },
+          });
           emitCommittedOrderLifecycle(webhookOrder, SOCKET_EVENTS.ORDER_STATUS);
         }
       }
@@ -820,6 +933,24 @@ export const handleRazorpayWebhook = asyncHandler(async (req, res) => {
           { new: true }
         );
         if (revertedOrder) {
+          const customerRecipient = await resolveUserRecipient(revertedOrder.customerId);
+          await createNotification({
+            userId: revertedOrder.customerId,
+            title: 'Refund Failed',
+            message: `Your refund for order ${revertedOrder.orderNumber} failed at the payment gateway. Our team will review it shortly.`,
+            category: 'REFUND_UPDATE',
+            relatedOrderId: revertedOrder._id,
+            relatedUrl: `/account/orders/${revertedOrder._id}`,
+            emailTo: customerRecipient.email,
+            recipientName: customerRecipient.name,
+            dedupeKey: `refund_failed:${refundEntity.id || payment._id.toString()}`,
+            templateKey: 'REFUND_UPDATE',
+            templateData: {
+              orderNumber: revertedOrder.orderNumber,
+              paymentStatus: 'FAILED',
+              reason: 'Payment gateway could not complete refund transfer.',
+            },
+          });
           emitCommittedOrderLifecycle(revertedOrder, SOCKET_EVENTS.ORDER_STATUS);
         }
       }
@@ -910,6 +1041,27 @@ export const requestCustomerRefund = asyncHandler(async (req, res) => {
     );
 
     return { refundDoc, updatedOrder };
+  });
+
+  await createNotification({
+    userId: req.user._id,
+    title: 'Refund Request Received',
+    message: `Your refund request of ₹${requestedAmount} for order ${order.orderNumber} is pending review.`,
+    category: 'REFUND_UPDATE',
+    relatedOrderId: order._id,
+    relatedUrl: `/account/orders/${order._id}`,
+    emailTo: req.user.email,
+    recipientName: req.user.name,
+    dedupeKey: `refund_requested:${refund.refundDoc._id.toString()}:${new Date(
+      refund.refundDoc.updatedAt || Date.now()
+    ).getTime()}`,
+    templateKey: 'REFUND_UPDATE',
+    templateData: {
+      orderNumber: order.orderNumber,
+      refundAmount: requestedAmount,
+      paymentStatus: PAYMENT_STATUS.REFUND_PENDING,
+      reason,
+    },
   });
 
   emitCommittedOrderLifecycle(refund.updatedOrder, SOCKET_EVENTS.ORDER_STATUS);
@@ -1024,6 +1176,27 @@ export const processRefund = asyncHandler(async (req, res) => {
       });
 
       await releaseLocks(false);
+      const customerRecipient = await resolveUserRecipient(updatedOrder.customerId);
+      await createNotification({
+        userId: updatedOrder.customerId,
+        title: 'Refund Request Rejected',
+        message: `Your refund request for order ${updatedOrder.orderNumber} was declined${adminNote ? `: ${adminNote}` : '.'}`,
+        category: 'REFUND_UPDATE',
+        relatedOrderId: updatedOrder._id,
+        relatedUrl: `/account/orders/${updatedOrder._id}`,
+        emailTo: customerRecipient.email,
+        recipientName: customerRecipient.name,
+        dedupeKey: `refund_rejected:${refund._id.toString()}:${new Date(
+          refund.processedAt || Date.now()
+        ).getTime()}`,
+        templateKey: 'REFUND_UPDATE',
+        templateData: {
+          orderNumber: updatedOrder.orderNumber,
+          refundAmount: refund.amount,
+          paymentStatus: 'REJECTED',
+          reason: adminNote || 'Refund request declined after review',
+        },
+      });
       emitCommittedOrderLifecycle(updatedOrder, SOCKET_EVENTS.ORDER_STATUS);
       return sendSuccess(res, { message: 'Refund request rejected.', data: { refund } });
     }
@@ -1225,6 +1398,13 @@ export const processRefund = asyncHandler(async (req, res) => {
 
     await releaseLocks(false);
 
+    const customerRecipient = await resolveUserRecipient(finalized.updatedOrder.customerId);
+    const refundDedupeKey = providerRefundId
+      ? `refund_processed:${providerRefundId}`
+      : `refund_processed:${finalized.refund._id.toString()}:part:${
+          finalized.refund.partialRefunds?.length || 1
+        }`;
+
     await createNotification({
       userId: finalized.updatedOrder.customerId,
       title: isFullRefund ? 'Refund Processed' : 'Partial Refund Processed',
@@ -1232,6 +1412,18 @@ export const processRefund = asyncHandler(async (req, res) => {
       category: 'REFUND_UPDATE',
       relatedOrderId: finalized.updatedOrder._id,
       relatedUrl: `/account/orders/${finalized.updatedOrder._id}`,
+      emailTo: customerRecipient.email,
+      recipientName: customerRecipient.name,
+      dedupeKey: refundDedupeKey,
+      templateKey: 'REFUND_UPDATE',
+      templateData: {
+        orderNumber: finalized.updatedOrder.orderNumber,
+        refundAmount: requestedAmount,
+        paymentStatus: isFullRefund
+          ? PAYMENT_STATUS.REFUNDED
+          : PAYMENT_STATUS.PARTIALLY_REFUNDED,
+        reason: claimedRefund?.reason || adminNote || 'Refund processed',
+      },
     });
 
     await recordActivity({

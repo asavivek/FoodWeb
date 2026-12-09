@@ -6,6 +6,8 @@ import { sendSuccess } from '../utils/ApiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { ROLES } from '../utils/constants.js';
 import { bindAssetToEntity, verifyOwnedAssetForEntity } from '../services/assetService.js';
+import { createNotification, resolveUserRecipient } from '../services/notificationService.js';
+import { Order } from '../models/Order.js';
 
 const HTTP_IMAGE_URL_SCHEMA = z
   .string()
@@ -78,6 +80,29 @@ export const createTicket = asyncHandler(async (req, res) => {
     }
   }
 
+  const orderDoc = ticket.orderId
+    ? await Order.findById(ticket.orderId).select('orderNumber').catch(() => null)
+    : null;
+
+  await createNotification({
+    userId: req.user._id,
+    title: `Support Ticket Created (${ticket.ticketNumber})`,
+    message: `We received your support request (${ticket.ticketNumber}): ${ticket.subject}`,
+    category: 'SYSTEM',
+    relatedOrderId: ticket.orderId || null,
+    relatedUrl: '/contact',
+    emailTo: req.user.email,
+    recipientName: req.user.name,
+    dedupeKey: `support_created:${ticket._id.toString()}`,
+    templateKey: 'SUPPORT_UPDATE',
+    templateData: {
+      ticketNumber: ticket.ticketNumber,
+      ticketStatus: ticket.status,
+      ...(orderDoc?.orderNumber ? { orderNumber: orderDoc.orderNumber } : {}),
+      reason: ticket.subject,
+    },
+  });
+
   return sendSuccess(res, {
     statusCode: 201,
     message: 'Support ticket created.',
@@ -127,6 +152,51 @@ export const replyToTicket = asyncHandler(async (req, res) => {
   }
 
   await ticket.save();
+
+  const latestMsg = ticket.messages[ticket.messages.length - 1];
+  if (req.user.role === ROLES.ADMIN && ticket.userId.toString() !== req.user._id.toString()) {
+    const ownerRecipient = await resolveUserRecipient(ticket.userId);
+    await createNotification({
+      userId: ticket.userId,
+      title: `Support Ticket ${ticket.ticketNumber} Reply`,
+      message: `Support team posted a reply on ticket ${ticket.ticketNumber}.`,
+      category: 'SYSTEM',
+      relatedOrderId: ticket.orderId || null,
+      relatedUrl: '/contact',
+      emailTo: ownerRecipient.email,
+      recipientName: ownerRecipient.name,
+      dedupeKey: `support_reply:${ticket._id.toString()}:${latestMsg._id.toString()}`,
+      templateKey: 'SUPPORT_UPDATE',
+      templateData: {
+        ticketNumber: ticket.ticketNumber,
+        ticketStatus: ticket.status,
+        reason: req.body.message,
+      },
+    });
+  } else if (
+    req.user.role !== ROLES.ADMIN &&
+    ticket.assignedAdminId &&
+    ticket.assignedAdminId.toString() !== req.user._id.toString()
+  ) {
+    const adminRecipient = await resolveUserRecipient(ticket.assignedAdminId);
+    await createNotification({
+      userId: ticket.assignedAdminId,
+      title: `Customer Reply on Ticket ${ticket.ticketNumber}`,
+      message: `A new reply was posted on assigned ticket ${ticket.ticketNumber}.`,
+      category: 'SYSTEM',
+      relatedOrderId: ticket.orderId || null,
+      relatedUrl: '/admin/support',
+      emailTo: adminRecipient.email,
+      recipientName: adminRecipient.name,
+      dedupeKey: `support_reply:${ticket._id.toString()}:${latestMsg._id.toString()}:admin`,
+      templateKey: 'SUPPORT_UPDATE',
+      templateData: {
+        ticketNumber: ticket.ticketNumber,
+        ticketStatus: ticket.status,
+        reason: req.body.message,
+      },
+    });
+  }
 
   return sendSuccess(res, {
     message: 'Reply posted.',

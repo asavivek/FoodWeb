@@ -14,7 +14,7 @@ import {
   PAYMENT_STATUS,
   SOCKET_EVENTS,
 } from '../utils/constants.js';
-import { createNotification } from '../services/notificationService.js';
+import { createNotification, resolveUserRecipient } from '../services/notificationService.js';
 import { emitDeliveryAssignmentOffer } from '../sockets/index.js';
 import { getPlatformSettings } from '../services/pricingService.js';
 import { runWithOptionalTransaction } from '../config/db.js';
@@ -213,6 +213,12 @@ export const rejectOrder = asyncHandler(async (req, res) => {
     return updatedOrder;
   });
 
+  const customerRecipient = await resolveUserRecipient(order.customerId);
+  const refundNote =
+    order.paymentStatus === PAYMENT_STATUS.REFUND_PENDING
+      ? `${req.body.reason} (Refund of ₹${order.total} queued)`
+      : req.body.reason;
+
   await createNotification({
     userId: order.customerId,
     title: 'Order Rejected',
@@ -220,6 +226,17 @@ export const rejectOrder = asyncHandler(async (req, res) => {
     category: 'ORDER_REJECTED',
     relatedOrderId: order._id,
     relatedUrl: `/account/orders/${order._id}`,
+    emailTo: customerRecipient.email,
+    recipientName: customerRecipient.name,
+    dedupeKey: `order_status:${order._id.toString()}:RESTAURANT_REJECTED`,
+    templateKey: 'ORDER_STATUS_UPDATE',
+    templateData: {
+      orderNumber: order.orderNumber,
+      restaurantName: restaurant.restaurantName,
+      orderStatus: ORDER_STATUS.RESTAURANT_REJECTED,
+      total: order.total,
+      reason: refundNote,
+    },
   });
 
   emitCommittedOrderLifecycle(order, SOCKET_EVENTS.ORDER_REJECTED, {
