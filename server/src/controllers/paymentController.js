@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { z } from 'zod';
 import { Order } from '../models/Order.js';
 import { Payment } from '../models/Payment.js';
@@ -16,6 +17,7 @@ import {
 import {
   createRazorpayOrder,
   initiateRazorpayRefund,
+  isPaymentSandboxEnabled,
   isRazorpayConfigured,
   verifyRazorpayPaymentSignature,
   verifyRazorpayWebhookSignature,
@@ -59,12 +61,13 @@ export const createPaymentOrderSchema = z.object({
 
 export const verifyPaymentSchema = z.object({
   orderId: z.string().min(1),
-  razorpayOrderId: z.string().min(1),
-  razorpayPaymentId: z.string().min(1),
-  razorpaySignature: z.string().min(1),
+  razorpayOrderId: z.string().trim().min(1).optional().default(''),
+  razorpayPaymentId: z.string().trim().min(1).optional().default(''),
+  razorpaySignature: z.string().trim().optional().default(''),
   paymentMethod: z.string().optional().default('RAZORPAY'),
   amount: z.number().positive().optional(),
   currency: z.string().trim().toUpperCase().optional(),
+  isSandbox: z.boolean().optional().default(false),
 });
 
 export const refundRequestSchema = z.object({
@@ -203,14 +206,127 @@ export const createPaymentOrder = asyncHandler(async (req, res) => {
   }
 });
 
-export const verifyPayment = asyncHandler(async (req, res) => {
-  if (!isRazorpayConfigured()) {
-    throw new ApiError(
-      503,
-      'Online payment verification is unavailable because Razorpay credentials are not configured.'
+async function finalizeVerifiedOrderPayment({
+  order,
+  user,
+  paymentDoc = null,
+  providerOrderId,
+  providerPaymentId,
+  paymentMethod = 'RAZORPAY',
+  statusNote,
+  transactionDescription,
+}) {
+  const updatedOrder = await runWithOptionalTransaction(async (session) => {
+    const sessionOpts = session ? { session } : {};
+    const claimedOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        orderStatus: { $nin: CLOSED_UNPAYABLE_STATUSES },
+        paymentStatus: { $in: [PAYMENT_STATUS.PENDING, PAYMENT_STATUS.FAILED] },
+      },
+      {
+        $set: { paymentStatus: PAYMENT_STATUS.PAID },
+        $push: {
+          statusHistory: {
+            status: order.orderStatus,
+            updatedBy: user._id,
+            note: statusNote,
+          },
+        },
+      },
+      { new: true, ...sessionOpts }
     );
-  }
+    if (!claimedOrder) {
+      throw new ApiError(409, 'Payment already verified or order is no longer payable.');
+    }
 
+    if (paymentDoc) {
+      const claimedPayment = await Payment.findOneAndUpdate(
+        {
+          _id: paymentDoc._id,
+          paymentStatus: { $nin: ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'] },
+        },
+        {
+          $set: {
+            providerPaymentId,
+            paymentStatus: 'CAPTURED',
+            signatureVerified: true,
+            paymentMethod: paymentMethod || 'RAZORPAY',
+            transactionReference: providerPaymentId,
+            failureReason: '',
+          },
+        },
+        { new: true, ...sessionOpts }
+      );
+      if (!claimedPayment) {
+        throw new ApiError(409, 'Payment has already been captured.');
+      }
+    } else {
+      await Payment.findOneAndUpdate(
+        { orderId: claimedOrder._id, providerOrderId },
+        {
+          $set: {
+            customerId: user._id,
+            provider: 'RAZORPAY',
+            providerOrderId,
+            providerPaymentId,
+            amount: claimedOrder.total,
+            currency: 'INR',
+            paymentMethod: paymentMethod || 'RAZORPAY',
+            paymentStatus: 'CAPTURED',
+            signatureVerified: true,
+            transactionReference: providerPaymentId,
+            failureReason: '',
+          },
+        },
+        { upsert: true, new: true, ...sessionOpts }
+      );
+    }
+
+    await Transaction.findOneAndUpdate(
+      { orderId: claimedOrder._id, type: 'ORDER_PAYMENT' },
+      {
+        $setOnInsert: {
+          orderId: claimedOrder._id,
+          userId: user._id,
+          restaurantId: claimedOrder.restaurantId,
+          type: 'ORDER_PAYMENT',
+          amount: claimedOrder.total,
+          currency: 'INR',
+          status: 'COMPLETED',
+          description: transactionDescription(claimedOrder),
+        },
+      },
+      { upsert: true, new: true, ...sessionOpts }
+    );
+
+    return claimedOrder;
+  });
+
+  await createNotification({
+    userId: user._id,
+    title: 'Payment Confirmed',
+    message: `Your payment of ₹${updatedOrder.total} for order ${updatedOrder.orderNumber} was verified.`,
+    category: 'PAYMENT_CONFIRMATION',
+    relatedOrderId: updatedOrder._id,
+    relatedUrl: `/account/orders/${updatedOrder._id}`,
+    emailTo: user.email,
+    recipientName: user.name,
+    dedupeKey: `payment_captured:${updatedOrder._id.toString()}`,
+    templateKey: 'PAYMENT_UPDATE',
+    templateData: {
+      orderNumber: updatedOrder.orderNumber,
+      total: updatedOrder.total,
+      paymentMethod: updatedOrder.paymentMethod,
+      paymentStatus: PAYMENT_STATUS.PAID,
+    },
+  });
+
+  emitCommittedOrderLifecycle(updatedOrder, SOCKET_EVENTS.ORDER_STATUS);
+  return updatedOrder;
+}
+
+export const verifyPayment = asyncHandler(async (req, res) => {
   const {
     orderId,
     razorpayOrderId,
@@ -219,10 +335,40 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     paymentMethod,
     amount,
     currency,
+    isSandbox,
   } = req.body;
+
+  if (isSandbox) {
+    if (isRazorpayConfigured()) {
+      throw new ApiError(
+        400,
+        'Sandbox payment verification is disabled when live Razorpay credentials are configured.'
+      );
+    }
+    if (!isPaymentSandboxEnabled()) {
+      throw new ApiError(
+        503,
+        'Online payment verification is unavailable because Razorpay credentials are not configured.'
+      );
+    }
+  } else {
+    if (!isRazorpayConfigured()) {
+      throw new ApiError(
+        503,
+        'Online payment verification is unavailable because Razorpay credentials are not configured.'
+      );
+    }
+    if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+      throw new ApiError(400, 'Razorpay payment IDs and signature are required.');
+    }
+  }
 
   const order = await Order.findOne({ _id: orderId, customerId: req.user._id });
   if (!order) throw new ApiError(404, 'Order not found.');
+
+  if (order.paymentMethod !== PAYMENT_METHOD.RAZORPAY) {
+    throw new ApiError(400, 'Online payment verification is only valid for Razorpay orders.');
+  }
 
   if (CLOSED_UNPAYABLE_STATUSES.includes(order.orderStatus)) {
     throw new ApiError(400, 'Cannot verify payment for a cancelled or closed order.');
@@ -237,6 +383,44 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     ].includes(order.paymentStatus)
   ) {
     throw new ApiError(409, 'Payment already verified for this order.');
+  }
+
+  if (currency && currency !== 'INR') {
+    throw new ApiError(400, 'Invalid currency for payment verification.');
+  }
+  if (amount !== undefined && Math.round(Number(amount) * 100) !== Math.round(order.total * 100)) {
+    throw new ApiError(400, 'Submitted payment amount does not match order total.');
+  }
+
+  if (isSandbox) {
+    const sandboxOrderId =
+      razorpayOrderId || `order_test_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const sandboxPaymentId =
+      razorpayPaymentId || `pay_test_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
+    const duplicate = await Payment.findOne({
+      providerPaymentId: sandboxPaymentId,
+      paymentStatus: { $in: ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'] },
+    });
+    if (duplicate) {
+      throw new ApiError(409, 'Duplicate payment transaction detected.');
+    }
+
+    const updatedOrder = await finalizeVerifiedOrderPayment({
+      order,
+      user: req.user,
+      providerOrderId: sandboxOrderId,
+      providerPaymentId: sandboxPaymentId,
+      paymentMethod: paymentMethod || 'RAZORPAY',
+      statusNote: 'Online payment verified via Razorpay Test Sandbox',
+      transactionDescription: (claimed) =>
+        `Razorpay Test Sandbox payment captured for order ${claimed.orderNumber}`,
+    });
+
+    return sendSuccess(res, {
+      message: 'Payment verified successfully (Test Sandbox).',
+      data: { order: updatedOrder, isSandbox: true },
+    });
   }
 
   // Prevent duplicate providerPaymentId replay across any order
@@ -267,12 +451,6 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     Math.round(payment.amount * 100) !== Math.round(order.total * 100)
   ) {
     throw new ApiError(400, 'Payment amount or currency mismatch.');
-  }
-  if (currency && currency !== 'INR') {
-    throw new ApiError(400, 'Invalid currency for payment verification.');
-  }
-  if (amount !== undefined && Math.round(Number(amount) * 100) !== Math.round(order.total * 100)) {
-    throw new ApiError(400, 'Submitted payment amount does not match order total.');
   }
 
   const isValid = verifyRazorpayPaymentSignature({
@@ -342,92 +520,17 @@ export const verifyPayment = asyncHandler(async (req, res) => {
     throw new ApiError(400, 'Payment signature verification failed.');
   }
 
-  const updatedOrder = await runWithOptionalTransaction(async (session) => {
-    const sessionOpts = session ? { session } : {};
-    const claimedOrder = await Order.findOneAndUpdate(
-      {
-        _id: order._id,
-        orderStatus: { $nin: CLOSED_UNPAYABLE_STATUSES },
-        paymentStatus: { $in: [PAYMENT_STATUS.PENDING, PAYMENT_STATUS.FAILED] },
-      },
-      {
-        $set: { paymentStatus: PAYMENT_STATUS.PAID },
-        $push: {
-          statusHistory: {
-            status: order.orderStatus,
-            updatedBy: req.user._id,
-            note: 'Online payment verified via Razorpay',
-          },
-        },
-      },
-      { new: true, ...sessionOpts }
-    );
-    if (!claimedOrder) {
-      throw new ApiError(409, 'Payment already verified or order is no longer payable.');
-    }
-
-    const claimedPayment = await Payment.findOneAndUpdate(
-      {
-        _id: payment._id,
-        paymentStatus: { $nin: ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'] },
-      },
-      {
-        $set: {
-          providerPaymentId: razorpayPaymentId,
-          paymentStatus: 'CAPTURED',
-          signatureVerified: true,
-          paymentMethod: paymentMethod || 'RAZORPAY',
-          transactionReference: razorpayPaymentId,
-          failureReason: '',
-        },
-      },
-      { new: true, ...sessionOpts }
-    );
-
-    if (!claimedPayment) {
-      throw new ApiError(409, 'Payment has already been captured.');
-    }
-
-    await Transaction.findOneAndUpdate(
-      { orderId: claimedOrder._id, type: 'ORDER_PAYMENT' },
-      {
-        $setOnInsert: {
-          orderId: claimedOrder._id,
-          userId: req.user._id,
-          restaurantId: claimedOrder.restaurantId,
-          type: 'ORDER_PAYMENT',
-          amount: claimedOrder.total,
-          currency: 'INR',
-          status: 'COMPLETED',
-          description: `Razorpay payment captured for order ${claimedOrder.orderNumber}`,
-        },
-      },
-      { upsert: true, new: true, ...sessionOpts }
-    );
-
-    return claimedOrder;
+  const updatedOrder = await finalizeVerifiedOrderPayment({
+    order,
+    user: req.user,
+    paymentDoc: payment,
+    providerOrderId: razorpayOrderId,
+    providerPaymentId: razorpayPaymentId,
+    paymentMethod: paymentMethod || 'RAZORPAY',
+    statusNote: 'Online payment verified via Razorpay',
+    transactionDescription: (claimed) =>
+      `Razorpay payment captured for order ${claimed.orderNumber}`,
   });
-
-  await createNotification({
-    userId: req.user._id,
-    title: 'Payment Confirmed',
-    message: `Your payment of ₹${updatedOrder.total} for order ${updatedOrder.orderNumber} was verified.`,
-    category: 'PAYMENT_CONFIRMATION',
-    relatedOrderId: updatedOrder._id,
-    relatedUrl: `/account/orders/${updatedOrder._id}`,
-    emailTo: req.user.email,
-    recipientName: req.user.name,
-    dedupeKey: `payment_captured:${updatedOrder._id.toString()}`,
-    templateKey: 'PAYMENT_UPDATE',
-    templateData: {
-      orderNumber: updatedOrder.orderNumber,
-      total: updatedOrder.total,
-      paymentMethod: updatedOrder.paymentMethod,
-      paymentStatus: PAYMENT_STATUS.PAID,
-    },
-  });
-
-  emitCommittedOrderLifecycle(updatedOrder, SOCKET_EVENTS.ORDER_STATUS);
 
   return sendSuccess(res, {
     message: 'Payment verified successfully.',
@@ -1456,6 +1559,7 @@ export const getPaymentConfigStatus = asyncHandler(async (req, res) => {
     message: 'Payment gateway configuration status.',
     data: {
       razorpayConfigured: configured,
+      sandboxEnabled: !configured && isPaymentSandboxEnabled(),
       keyId: configured ? env.RAZORPAY_KEY_ID : '',
       currency: 'INR',
     },

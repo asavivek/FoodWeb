@@ -136,9 +136,11 @@ describe('Phase 5 - Customer Ordering UI, Validation & Responsiveness', () => {
     );
 
     expect(await screen.findByText('Asha')).toBeInTheDocument();
-    expect(screen.getByText('Requires Razorpay API keys')).toBeInTheDocument();
+    expect(
+      screen.getByText('UPI, Cards, NetBanking & Wallets (Test Sandbox)')
+    ).toBeInTheDocument();
     const rzpButton = screen.getByRole('button', { name: /Razorpay Online/i });
-    expect(rzpButton).toBeDisabled();
+    expect(rzpButton).toBeEnabled();
 
     const placeBtn = screen.getByRole('button', { name: /Place Order/i });
     fireEvent.click(placeBtn);

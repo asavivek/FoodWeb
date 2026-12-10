@@ -1076,3 +1076,22 @@ Verified directly in [authController.js](file:///d:/Full%20Stack%20Projects/Proj
 - **Builds & Syntax Verification:** `node --check` passed on all `server/src/**/*.js` files; `npm --workspace=client run build` (`vite build`) succeeded cleanly (`✓ built in 22.32s`).
 - **Production Dependency Audits (`--omit=dev`):** `client` reported `0 vulnerabilities`; `server` reported `2 critical` severity advisories on transitive `mongodb` under `mongoose` (`GHSA-qmhq-mh7j-xr7c`, `GHSA-77w5-j825-v4qm`, fix requires breaking `mongoose@9.13.3` upgrade; dependencies unchanged per scope).
 - **Remaining Limitations:** High-frequency kitchen/delivery steps (`acceptOrder`, `PREPARING`, `READY_FOR_PICKUP`, `OPEN` rider broadcasts, `acceptAssignment`, `PICKED_UP`, `OUT_FOR_DELIVERY`) remain real-time Socket.IO/in-app only to prevent email fatigue; delivery remains at-least-once across mid-SMTP-commit crashes; Render Free sleep pauses worker polling until next wake-up; live SMTP/DNS/encryption secrets remain unconfigured pending production deployment sign-off; server dependency audit still flags the upstream transitive `mongodb`/`mongoose` advisory pending a dedicated dependency-upgrade decision.
+
+---
+
+### Dependency Security Remediation & Render Blueprint Prep (2026-12-10)
+
+> **Status:** **COMPLETE & VERIFIED (Local Uncommitted — Pending Commit, Encryption Key in Render, & Push)**
+
+- **Render Runtime Verified:** Inspected Render deployment log (`dep-dcbt6h60tbcc73e9nv20`, commit `04acbbc`) for `foodweb-api-xf1o`: production service runs **Node.js `24.22.1`** (satisfying `>= 20.19.0`).
+- **Security Upgrade (`mongoose@9.13.4` / `mongodb@7.9.1`):**
+  - Upgraded `mongoose` in [server/package.json](file:///d:/Full%20Stack%20Projects/Project%201/server/package.json) (`^9.13.3` -> resolved `9.13.4`, bringing in `mongodb@7.9.1` >= `7.8.0`), remediating both `GHSA-qmhq-mh7j-xr7c` (SRV parent-domain guard bypass) and `GHSA-77w5-j825-v4qm` (`timeoutMS` connection pool desync).
+  - Added `"engines": { "node": ">=20.19.0" }` in [server/package.json](file:///d:/Full%20Stack%20Projects/Project%201/server/package.json).
+  - Refactored `userSchema.pre('save')` in [User.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/models/User.js#L134-L137) to promise-based `async function hashPassword()` without the deprecated Mongoose 8 `next()` callback.
+  - Updated `runWithOptionalTransaction()` in [db.js](file:///d:/Full%20Stack%20Projects/Project%201/server/src/config/db.js#L195-L202) to recognize `mongodb@7.9`'s standalone `'does not support retryable writes'` error in non-production environments while continuing to fail closed with `503` in `production`.
+  - Declared `- key: EMAIL_OUTBOX_ENCRYPTION_KEY` (`sync: false`) in [render.yaml](file:///d:/Full%20Stack%20Projects/Project%201/render.yaml#L47-L52) so Render Blueprint sync preserves the manually entered encryption secret.
+- **Verification Results (Post-Upgrade):**
+  - **Complete Backend Test Suite (`npm --workspace=server run test -- --maxWorkers=2`):** `16/16` files passed, `82/82` tests passed.
+  - **Complete Frontend Test Suite (`npm --workspace=client run test`):** `8/8` files passed, `24/24` tests passed.
+  - **Builds & Syntax Verification:** `node --check` passed on all `server/src/**/*.js` files; `vite build` succeeded cleanly (`✓ built in 26.55s`).
+  - **Production Dependency Audits (`--omit=dev`):** `found 0 vulnerabilities` in both `server` and `client`.

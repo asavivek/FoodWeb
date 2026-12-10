@@ -374,11 +374,13 @@ describe('Phase 5 - Customer Ordering Journey, Validation & Security', () => {
       });
     expect(wrongAddrOrder.status).toBe(404);
 
-    // Unconfigured Razorpay must be rejected instead of creating orphan unpaid orders
+    // Unconfigured Razorpay (with sandbox disabled) must be rejected instead of creating orphan unpaid orders
     const prevKeyId = env.RAZORPAY_KEY_ID;
     const prevSecret = env.RAZORPAY_KEY_SECRET;
+    const prevSandbox = env.ALLOW_PAYMENT_SANDBOX;
     env.RAZORPAY_KEY_ID = '';
     env.RAZORPAY_KEY_SECRET = '';
+    env.ALLOW_PAYMENT_SANDBOX = false;
     const unconfiguredRzp = await request(app)
       .post('/api/v1/orders')
       .set('Authorization', `Bearer ${customer.token}`)
@@ -389,6 +391,7 @@ describe('Phase 5 - Customer Ordering Journey, Validation & Security', () => {
     expect(unconfiguredRzp.status).toBe(503);
     env.RAZORPAY_KEY_ID = prevKeyId;
     env.RAZORPAY_KEY_SECRET = prevSecret;
+    env.ALLOW_PAYMENT_SANDBOX = prevSandbox;
 
     // Duplicate/idempotent COD order submission with idempotencyKey + concurrent double click
     const idemKey = 'checkout-idem-key-123456';

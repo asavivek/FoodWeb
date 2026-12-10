@@ -162,15 +162,18 @@ describe('Phase 9 - Razorpay Payment Integration, Webhooks, Retries & Partial/Fu
     const prevKeyId = env.RAZORPAY_KEY_ID;
     const prevSecret = env.RAZORPAY_KEY_SECRET;
     const prevWebhook = env.RAZORPAY_WEBHOOK_SECRET;
+    const prevSandbox = env.ALLOW_PAYMENT_SANDBOX;
     env.RAZORPAY_KEY_ID = '';
     env.RAZORPAY_KEY_SECRET = '';
     env.RAZORPAY_WEBHOOK_SECRET = '';
+    env.ALLOW_PAYMENT_SANDBOX = false;
 
     try {
       const cfg = await request(app).get('/api/v1/payments/config-status');
       expect(cfg.status).toBe(200);
       expect(cfg.body.data).toEqual({
         razorpayConfigured: false,
+        sandboxEnabled: false,
         keyId: '',
         currency: 'INR',
       });
@@ -182,7 +185,7 @@ describe('Phase 9 - Razorpay Payment Integration, Webhooks, Retries & Partial/Fu
       });
       expect(codSetup.orderCreateStatus).toBe(201);
 
-      // Creating a RAZORPAY order fails safely with 503 when credentials are missing
+      // Creating a RAZORPAY order fails safely with 503 when both live keys and sandbox are disabled
       await request(app)
         .post('/api/v1/cart/items')
         .set('Authorization', `Bearer ${codSetup.customer.token}`)
@@ -229,6 +232,89 @@ describe('Phase 9 - Razorpay Payment Integration, Webhooks, Retries & Partial/Fu
       env.RAZORPAY_KEY_ID = prevKeyId;
       env.RAZORPAY_KEY_SECRET = prevSecret;
       env.RAZORPAY_WEBHOOK_SECRET = prevWebhook;
+      env.ALLOW_PAYMENT_SANDBOX = prevSandbox;
+    }
+  });
+
+  it('supports Test Sandbox checkout fallback when live keys are absent and blocks isSandbox bypass when live keys exist', async () => {
+    const prevKeyId = env.RAZORPAY_KEY_ID;
+    const prevSecret = env.RAZORPAY_KEY_SECRET;
+    const prevSandbox = env.ALLOW_PAYMENT_SANDBOX;
+    env.RAZORPAY_KEY_ID = '';
+    env.RAZORPAY_KEY_SECRET = '';
+    env.ALLOW_PAYMENT_SANDBOX = true;
+
+    try {
+      const cfg = await request(app).get('/api/v1/payments/config-status');
+      expect(cfg.status).toBe(200);
+      expect(cfg.body.data).toEqual({
+        razorpayConfigured: false,
+        sandboxEnabled: true,
+        keyId: '',
+        currency: 'INR',
+      });
+
+      const fixture = await seedOrderFixture({
+        suffix: 'sandbox1',
+        paymentMethod: PAYMENT_METHOD.RAZORPAY,
+        price: 300,
+      });
+      expect(fixture.orderCreateStatus).toBe(201);
+      const orderId = fixture.order._id.toString();
+
+      // Non-sandbox verify must still fail cleanly with 503 when live keys are absent
+      const nonSandboxVerify = await request(app)
+        .post('/api/v1/payments/verify')
+        .set('Authorization', `Bearer ${fixture.customer.token}`)
+        .send({
+          orderId,
+          razorpayOrderId: 'order_test_1',
+          razorpayPaymentId: 'pay_test_1',
+          razorpaySignature: 'bad_sig',
+        });
+      expect(nonSandboxVerify.status).toBe(503);
+
+      // Sandbox verify succeeds and persists CAPTURED Payment, PAID Order, and Transaction
+      const sandboxVerify = await request(app)
+        .post('/api/v1/payments/verify')
+        .set('Authorization', `Bearer ${fixture.customer.token}`)
+        .send({
+          orderId,
+          paymentMethod: 'UPI_SANDBOX',
+          isSandbox: true,
+        });
+      expect(sandboxVerify.status).toBe(200);
+      expect(sandboxVerify.body.data.isSandbox).toBe(true);
+      expect(sandboxVerify.body.data.order.paymentStatus).toBe(PAYMENT_STATUS.PAID);
+
+      const savedPayment = await Payment.findOne({ orderId: fixture.order._id }).lean();
+      expect(savedPayment).toBeTruthy();
+      expect(savedPayment.paymentStatus).toBe('CAPTURED');
+      expect(savedPayment.providerPaymentId).toMatch(/^pay_test_/);
+
+      const savedTx = await Transaction.findOne({ orderId: fixture.order._id }).lean();
+      expect(savedTx?.status).toBe('COMPLETED');
+
+      // When live Razorpay credentials ARE configured, isSandbox: true must be strictly rejected
+      env.RAZORPAY_KEY_ID = 'rzp_test_liveblock';
+      env.RAZORPAY_KEY_SECRET = 'liveblock_secret_123';
+      const liveFixture = await seedOrderFixture({
+        suffix: 'sandbox_liveblock',
+        paymentMethod: PAYMENT_METHOD.RAZORPAY,
+        price: 200,
+      });
+      const blockedSandbox = await request(app)
+        .post('/api/v1/payments/verify')
+        .set('Authorization', `Bearer ${liveFixture.customer.token}`)
+        .send({
+          orderId: liveFixture.order._id.toString(),
+          isSandbox: true,
+        });
+      expect(blockedSandbox.status).toBe(400);
+    } finally {
+      env.RAZORPAY_KEY_ID = prevKeyId;
+      env.RAZORPAY_KEY_SECRET = prevSecret;
+      env.ALLOW_PAYMENT_SANDBOX = prevSandbox;
     }
   });
 

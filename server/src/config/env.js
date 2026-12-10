@@ -26,6 +26,10 @@ export const env = {
   RAZORPAY_KEY_ID: process.env.RAZORPAY_KEY_ID || '',
   RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET || '',
   RAZORPAY_WEBHOOK_SECRET: process.env.RAZORPAY_WEBHOOK_SECRET || '',
+  ALLOW_PAYMENT_SANDBOX:
+    process.env.ALLOW_PAYMENT_SANDBOX !== undefined
+      ? process.env.ALLOW_PAYMENT_SANDBOX === 'true'
+      : true,
   EMAIL_HOST: process.env.EMAIL_HOST || '',
   EMAIL_PORT: Number(process.env.EMAIL_PORT) || 587,
   EMAIL_USER: process.env.EMAIL_USER || '',

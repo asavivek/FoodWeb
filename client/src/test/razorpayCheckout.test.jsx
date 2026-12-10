@@ -243,4 +243,91 @@ describe('Phase 9 - Frontend Razorpay Checkout & Retry Payment UI', () => {
     );
     expect(mockToastSuccess).toHaveBeenCalledWith('Payment verified and confirmed!');
   });
+
+  it('opens RazorpaySimulatorModal in Test Sandbox mode when live keys are unconfigured, handles failure retry, and confirms order', async () => {
+    mockGet.mockImplementation((url) => {
+      if (url === '/users/addresses') {
+        return Promise.resolve({
+          data: {
+            data: {
+              addresses: [
+                {
+                  _id: 'addr1',
+                  label: 'Home',
+                  recipientName: 'Priya',
+                  addressLine: '12 Main Rd',
+                  city: 'Bengaluru',
+                  postalCode: '560001',
+                  isDefault: true,
+                },
+              ],
+            },
+          },
+        });
+      }
+      if (url === '/payments/config-status') {
+        return Promise.resolve({
+          data: { data: { razorpayConfigured: false, sandboxEnabled: true, keyId: '', currency: 'INR' } },
+        });
+      }
+      return Promise.resolve({ data: { data: {} } });
+    });
+
+    mockPost.mockImplementation((url) => {
+      if (url === '/orders') {
+        return Promise.resolve({
+          data: { data: { order: { _id: 'ord-sbx-1', orderNumber: 'FW-SBX-1', total: 297.5 } } },
+        });
+      }
+      if (url === '/payments/verify') {
+        return Promise.resolve({
+          data: { data: { order: { _id: 'ord-sbx-1', orderNumber: 'FW-SBX-1', paymentStatus: 'PAID' }, isSandbox: true } },
+        });
+      }
+      return Promise.resolve({ data: { data: {} } });
+    });
+
+    renderWithClient(
+      <Routes>
+        <Route path="/" element={<CheckoutPage />} />
+        <Route path="/checkout/success" element={<CheckoutSuccessPage />} />
+      </Routes>
+    );
+
+    expect(
+      await screen.findByText('UPI, Cards, NetBanking & Wallets (Test Sandbox)')
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Razorpay Online/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Place Order/i }));
+
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByText('TEST MODE')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('success@razorpay')).toBeInTheDocument();
+
+    // Switch through Card & NetBanking tabs
+    fireEvent.click(screen.getByRole('button', { name: /^Card$/i }));
+    expect(screen.getByDisplayValue('4111 •••• •••• 1111')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^NetBanking$/i }));
+    expect(screen.getByRole('button', { name: 'HDFC' })).toBeInTheDocument();
+
+    // Simulate Failure -> keeps pending order so retry does not create a second order
+    fireEvent.click(screen.getByRole('button', { name: /Simulate Failure/i }));
+    expect(await screen.findByText(/Simulated Razorpay payment declined/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry Payment/i }));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Pay ₹297\.50 \(Simulate Success\)/i }));
+
+    expect(await screen.findByText('Order Confirmed!')).toBeInTheDocument();
+    expect(mockPost.mock.calls.filter((c) => c[0] === '/orders')).toHaveLength(1);
+    expect(mockPost).toHaveBeenCalledWith(
+      '/payments/verify',
+      expect.objectContaining({
+        orderId: 'ord-sbx-1',
+        isSandbox: true,
+      })
+    );
+    expect(mockFetchCart).toHaveBeenCalled();
+  });
 });

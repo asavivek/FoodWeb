@@ -7,6 +7,7 @@ import { api, getApiErrorMessage } from '../../services/api';
 import { useCartStore } from '../../store/cartStore';
 import { useAuthStore } from '../../store/authStore';
 import { launchRazorpayCheckoutForOrder } from '../../utils/razorpayCheckout';
+import { RazorpaySimulatorModal } from '../../components/common/RazorpaySimulatorModal';
 
 function generateIdempotencyKey() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -25,6 +26,7 @@ export function CheckoutPage() {
   const [specialInstructions, setSpecialInstructions] = useState('');
   const [placing, setPlacing] = useState(false);
   const [pendingOnlineOrder, setPendingOnlineOrder] = useState(null);
+  const [simulatorOrder, setSimulatorOrder] = useState(null);
   const [paymentError, setPaymentError] = useState('');
   const [idempotencyKey, setIdempotencyKey] = useState(() => generateIdempotencyKey());
 
@@ -64,6 +66,61 @@ export function CheckoutPage() {
   const minOrder = cart?.restaurant?.minimumOrder || 0;
   const belowMinOrder = minOrder > 0 && (cart?.subtotal || 0) < minOrder;
 
+  const isRazorpayLive = Boolean(payConfig?.razorpayConfigured);
+  const isRazorpaySandbox = !isRazorpayLive && payConfig?.sandboxEnabled !== false;
+  const isRazorpaySelectable = isRazorpayLive || isRazorpaySandbox;
+
+  const handleSandboxSuccess = async ({
+    razorpayOrderId,
+    razorpayPaymentId,
+    razorpaySignature,
+    paymentMethod: sandboxMethod,
+  }) => {
+    if (!simulatorOrder) return;
+    setPlacing(true);
+    setPaymentError('');
+    try {
+      const verifyRes = await api.post('/payments/verify', {
+        orderId: simulatorOrder._id,
+        razorpayOrderId,
+        razorpayPaymentId,
+        razorpaySignature,
+        paymentMethod: sandboxMethod,
+        isSandbox: true,
+      });
+      const confirmedOrder = verifyRes.data?.data?.order || simulatorOrder;
+      setSimulatorOrder(null);
+      setPendingOnlineOrder(null);
+      await fetchCart();
+      toast.success('Payment verified and order confirmed!');
+      navigate(
+        `/checkout/success?orderId=${confirmedOrder._id}&orderNumber=${confirmedOrder.orderNumber}`
+      );
+    } catch (err) {
+      const msg = getApiErrorMessage(err, 'Sandbox payment verification failed.');
+      setSimulatorOrder(null);
+      setPaymentError(msg);
+      toast.error(msg);
+    } finally {
+      setPlacing(false);
+    }
+  };
+
+  const handleSandboxFailure = (msg) => {
+    setSimulatorOrder(null);
+    setPaymentError(msg);
+    toast.error(msg);
+    setPlacing(false);
+  };
+
+  const handleSandboxDismiss = () => {
+    const msg = 'Payment was dismissed. You can retry payment now or from Order Details.';
+    setSimulatorOrder(null);
+    setPaymentError(msg);
+    toast.error(msg);
+    setPlacing(false);
+  };
+
   const handlePlaceOrder = async () => {
     if (placing) return;
     if (!selectedAddressId) {
@@ -101,6 +158,13 @@ export function CheckoutPage() {
       }
 
       setPendingOnlineOrder(order);
+
+      if (!isRazorpayLive) {
+        setSimulatorOrder(order);
+        setPlacing(false);
+        return;
+      }
+
       await launchRazorpayCheckoutForOrder({
         order,
         user,
@@ -227,21 +291,23 @@ export function CheckoutPage() {
 
               <button
                 type="button"
-                disabled={!payConfig?.razorpayConfigured}
+                disabled={!isRazorpaySelectable}
                 onClick={() => setPaymentMethod('RAZORPAY')}
-                className={`flex items-center gap-3 rounded-xl border p-4 text-left disabled:cursor-not-allowed disabled:opacity-55 ${
+                className={`flex items-center gap-3 rounded-xl border p-4 text-left transition-all disabled:cursor-not-allowed disabled:opacity-55 ${
                   paymentMethod === 'RAZORPAY'
                     ? 'border-primary bg-cream/60 ring-1 ring-primary'
-                    : 'border-stone-200'
+                    : 'border-stone-200 hover:border-stone-300'
                 }`}
               >
                 <CreditCard className="h-6 w-6 text-primary" />
                 <div>
                   <p className="text-sm font-bold text-charcoal">Razorpay Online</p>
                   <p className="text-xs text-stone-500">
-                    {payConfig?.razorpayConfigured
+                    {isRazorpayLive
                       ? 'UPI, Cards, Net Banking'
-                      : 'Requires Razorpay API keys'}
+                      : isRazorpaySandbox
+                        ? 'UPI, Cards, NetBanking & Wallets (Test Sandbox)'
+                        : 'Requires Razorpay API keys'}
                   </p>
                 </div>
               </button>
@@ -353,6 +419,15 @@ export function CheckoutPage() {
           </div>
         </div>
       </div>
+      <RazorpaySimulatorModal
+        isOpen={Boolean(simulatorOrder)}
+        order={simulatorOrder}
+        user={user}
+        isVerifying={placing}
+        onSimulateSuccess={handleSandboxSuccess}
+        onSimulateFailure={handleSandboxFailure}
+        onDismiss={handleSandboxDismiss}
+      />
     </div>
   );
 }

@@ -6,6 +6,7 @@ import { CheckCircle2, CreditCard, Phone, Star, XCircle } from 'lucide-react';
 import { api, getApiErrorMessage } from '../../services/api';
 import { useAuthStore } from '../../store/authStore';
 import { launchRazorpayCheckoutForOrder } from '../../utils/razorpayCheckout';
+import { RazorpaySimulatorModal } from '../../components/common/RazorpaySimulatorModal';
 import {
   isFreshOrderEvent,
   markSocketEventProcessed,
@@ -35,6 +36,7 @@ export function OrderDetailPage() {
   const [comment, setComment] = useState('');
   const [retryingPayment, setRetryingPayment] = useState(false);
   const [paymentRetryError, setPaymentRetryError] = useState('');
+  const [showSandboxModal, setShowSandboxModal] = useState(false);
 
   const { data: order, isLoading, isError, refetch } = useQuery({
     queryKey: ['order-detail', id],
@@ -42,6 +44,19 @@ export function OrderDetailPage() {
       const res = await api.get(`/orders/${id}`);
       return res.data.data.order;
     },
+  });
+
+  const { data: payConfig } = useQuery({
+    queryKey: ['payment-config'],
+    queryFn: async () => {
+      const res = await api.get('/payments/config-status');
+      return res.data.data;
+    },
+    enabled: Boolean(
+      order &&
+        order.paymentMethod === 'RAZORPAY' &&
+        ['PENDING', 'FAILED'].includes(order.paymentStatus)
+    ),
   });
 
   useEffect(() => {
@@ -140,10 +155,50 @@ export function OrderDetailPage() {
     onError: (err) => toast.error(getApiErrorMessage(err)),
   });
 
-  const handleRetryPayment = async () => {
-    if (!order || retryingPayment) return;
+  const isSandboxRetryMode =
+    payConfig?.razorpayConfigured === false && payConfig?.sandboxEnabled !== false;
+
+  const handleSandboxRetrySuccess = async ({
+    razorpayOrderId,
+    razorpayPaymentId,
+    razorpaySignature,
+    paymentMethod: sandboxMethod,
+  }) => {
+    if (!order) return;
     setRetryingPayment(true);
     setPaymentRetryError('');
+    try {
+      await api.post('/payments/verify', {
+        orderId: order._id,
+        razorpayOrderId,
+        razorpayPaymentId,
+        razorpaySignature,
+        paymentMethod: sandboxMethod,
+        isSandbox: true,
+      });
+      setShowSandboxModal(false);
+      toast.success('Payment verified and confirmed!');
+      queryClient.invalidateQueries({ queryKey: ['order-detail', id] });
+    } catch (err) {
+      const msg = getApiErrorMessage(err, 'Sandbox payment verification failed.');
+      setShowSandboxModal(false);
+      setPaymentRetryError(msg);
+      toast.error(msg);
+    } finally {
+      setRetryingPayment(false);
+    }
+  };
+
+  const handleRetryPayment = async () => {
+    if (!order || retryingPayment) return;
+    setPaymentRetryError('');
+
+    if (isSandboxRetryMode) {
+      setShowSandboxModal(true);
+      return;
+    }
+
+    setRetryingPayment(true);
     try {
       await launchRazorpayCheckoutForOrder({
         order,
@@ -441,6 +496,22 @@ export function OrderDetailPage() {
           </div>
         </div>
       )}
+      <RazorpaySimulatorModal
+        isOpen={showSandboxModal}
+        order={order}
+        user={user}
+        isVerifying={retryingPayment}
+        onSimulateSuccess={handleSandboxRetrySuccess}
+        onSimulateFailure={(msg) => {
+          setShowSandboxModal(false);
+          setPaymentRetryError(msg);
+          toast.error(msg);
+        }}
+        onDismiss={() => {
+          setShowSandboxModal(false);
+          setPaymentRetryError('Payment checkout dismissed. You can retry anytime.');
+        }}
+      />
     </div>
   );
 }

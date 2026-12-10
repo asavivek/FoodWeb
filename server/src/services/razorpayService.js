@@ -10,6 +10,10 @@ export function isRazorpayConfigured() {
   return Boolean(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET);
 }
 
+export function isPaymentSandboxEnabled() {
+  return !isRazorpayConfigured() && Boolean(env.ALLOW_PAYMENT_SANDBOX);
+}
+
 export function getRazorpayClient() {
   if (!isRazorpayConfigured()) {
     throw new ApiError(

@@ -195,6 +195,7 @@ export async function runWithOptionalTransaction(work) {
     const msg = err?.message || '';
     const unsupportedReplicaTx =
       msg.includes('Transaction numbers are only allowed on a replica set member') ||
+      msg.includes('does not support retryable writes') ||
       err?.code === 20;
 
     if (unsupportedReplicaTx && env.NODE_ENV !== 'production') {

@@ -33,7 +33,7 @@ import {
 } from '../services/orderLifecycleService.js';
 import { recordActivity } from '../services/activityLogService.js';
 import { runWithOptionalTransaction } from '../config/db.js';
-import { isRazorpayConfigured } from '../services/razorpayService.js';
+import { isPaymentSandboxEnabled, isRazorpayConfigured } from '../services/razorpayService.js';
 
 export const createOrderSchema = z.object({
   addressId: z.string().min(1, 'Delivery address is required'),
@@ -69,7 +69,11 @@ export const createOrder = asyncHandler(async (req, res) => {
     }
   }
 
-  if (paymentMethod === PAYMENT_METHOD.RAZORPAY && !isRazorpayConfigured()) {
+  if (
+    paymentMethod === PAYMENT_METHOD.RAZORPAY &&
+    !isRazorpayConfigured() &&
+    !isPaymentSandboxEnabled()
+  ) {
     throw new ApiError(
       503,
       'Online payment is currently unavailable because Razorpay is not configured.'
